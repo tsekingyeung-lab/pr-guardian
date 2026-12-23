@@ -1,5 +1,7 @@
 import json
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI
@@ -9,16 +11,36 @@ from pydantic import BaseModel
 
 from app.github_client import GitHubFetchError, PRData, fetch_pr_data
 from app.reviewer import LLMStreamClient, OpenAIStreamClient, stream_pr_review
+from app.workflow.checkpointer import (
+    create_memory_checkpointer,
+    create_postgres_checkpointer,
+)
+from app.workflow.routes import router as workflow_router
 
-app = FastAPI(title="PR Guardian API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        async with create_postgres_checkpointer(database_url) as saver:
+            app.state.checkpointer = saver
+            yield
+    else:
+        app.state.checkpointer = create_memory_checkpointer()
+        yield
+
+
+app = FastAPI(title="PR Guardian API", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(workflow_router)
 
 
 class ReviewRequest(BaseModel):

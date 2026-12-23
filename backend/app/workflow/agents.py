@@ -1,0 +1,173 @@
+import json
+from typing import Literal
+
+from pydantic import BaseModel, ValidationError
+
+from app.github_client import PRData
+from app.workflow.state import (
+    Finding,
+    LLMJsonClient,
+    PatchProposal,
+    TriagePlan,
+    extract_json_payload,
+)
+
+ReviewerRole = Literal["correctness", "security"]
+
+_SEVERITY_RANK: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
+
+_TRIAGE_SYSTEM_PROMPT = (
+    "You are a senior code review triage engineer. Analyze the pull request diff "
+    "and produce a concise triage plan as a JSON object with keys: "
+    '"summary" (string), "focus_files" (list of file paths), and '
+    '"risk_areas" (list of short risk descriptions). '
+    "Respond with JSON only."
+)
+
+_REVIEWER_SYSTEM_PROMPTS: dict[ReviewerRole, str] = {
+    "correctness": (
+        "You are a strict correctness code reviewer. Focus on logic bugs, regressions, "
+        "broken invariants, incorrect error handling, and behavioral mismatches. "
+        "Every finding MUST cite an exact file_path and a verbatim diff snippet in evidence. "
+        'Respond with JSON only: {"findings": [{"file_path": str, "line": int|null, '
+        '"severity": "high"|"medium"|"low", "title": str, "evidence": str, '
+        '"explanation": str, "suggestion": str}]}.'
+    ),
+    "security": (
+        "You are a strict security and edge-case code reviewer. Focus on vulnerabilities, "
+        "injection risks, auth/authz flaws, secrets exposure, unsafe defaults, and boundary "
+        "edge cases. Every finding MUST cite an exact file_path and a verbatim diff snippet "
+        'in evidence. Respond with JSON only: {"findings": [{"file_path": str, '
+        '"line": int|null, "severity": "high"|"medium"|"low", "title": str, '
+        '"evidence": str, "explanation": str, "suggestion": str}]}.'
+    ),
+}
+
+_PATCHER_SYSTEM_PROMPT = (
+    "You are a staff software engineer producing minimal, accurate unified diffs "
+    "to resolve selected pull request review findings. "
+    "Respond with JSON only as an object with keys: "
+    '"unified_diff" (string), "explanation" (string), and '
+    '"addressed_finding_ids" (list of finding ID strings).'
+)
+
+
+class _CandidateFinding(BaseModel):
+    file_path: str
+    line: int | None = None
+    severity: Literal["high", "medium", "low"]
+    title: str
+    evidence: str
+    explanation: str
+    suggestion: str
+
+
+def _format_pr_context(pr: PRData) -> str:
+    note = "\n[Note: diff was truncated due to size limit.]" if pr.truncated else ""
+    return f"PR: {pr.owner}/{pr.repo}#{pr.number} - {pr.title}{note}\n\nDiff:\n{pr.diff}"
+
+
+async def run_triage_agent(pr: PRData, llm: LLMJsonClient) -> TriagePlan:
+    """Analyze a PR diff with the fast LLM tier and produce a TriagePlan."""
+    user_prompt = _format_pr_context(pr)
+    raw = await llm.complete_json(_TRIAGE_SYSTEM_PROMPT, user_prompt, tier="fast")
+    try:
+        data = json.loads(extract_json_payload(raw))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object.")
+        return TriagePlan.model_validate(data)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise ValueError(f"Triage agent returned invalid JSON: {exc}") from exc
+
+
+async def run_reviewer_agent(
+    pr: PRData,
+    triage: TriagePlan,
+    role: ReviewerRole,
+    llm: LLMJsonClient,
+) -> list[Finding]:
+    """Run a specialist reviewer agent and enforce the mandatory Evidence Gate."""
+    system_prompt = _REVIEWER_SYSTEM_PROMPTS[role]
+    user_prompt = (
+        f"Triage Plan:\n{triage.model_dump_json(indent=2)}\n\n"
+        f"{_format_pr_context(pr)}"
+    )
+    raw = await llm.complete_json(system_prompt, user_prompt, tier="strong")
+    try:
+        parsed = json.loads(extract_json_payload(raw))
+        if isinstance(parsed, dict):
+            candidates_raw = parsed.get("findings")
+            if not isinstance(candidates_raw, list):
+                raise ValueError('Expected JSON object with a "findings" list.')
+        elif isinstance(parsed, list):
+            candidates_raw = parsed
+        else:
+            raise ValueError("Expected a JSON object or list of findings.")
+
+        candidates = [_CandidateFinding.model_validate(item) for item in candidates_raw]
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise ValueError(f"Reviewer agent ({role}) returned invalid JSON: {exc}") from exc
+
+    grounded: list[Finding] = []
+    for cand in candidates:
+        # Evidence Gate: drop ungrounded findings lacking file path or evidence snippet.
+        if not cand.file_path.strip() or not cand.evidence.strip():
+            continue
+        grounded.append(
+            Finding(
+                id=f"{role}-{len(grounded) + 1}",
+                agent=role,
+                file_path=cand.file_path,
+                line=cand.line,
+                severity=cand.severity,
+                title=cand.title,
+                evidence=cand.evidence,
+                explanation=cand.explanation,
+                suggestion=cand.suggestion,
+            )
+        )
+    return grounded
+
+
+def deduplicate_findings(findings: list[Finding]) -> list[Finding]:
+    """Deduplicate findings by (file_path, line, title), keeping highest severity."""
+    best: dict[tuple[str, int | None, str], Finding] = {}
+    for finding in findings:
+        key = (finding.file_path.strip(), finding.line, finding.title.strip().lower())
+        existing = best.get(key)
+        if existing is None or _SEVERITY_RANK[finding.severity] > _SEVERITY_RANK[existing.severity]:
+            best[key] = finding
+    return sorted(best.values(), key=lambda f: (-_SEVERITY_RANK[f.severity], f.id))
+
+
+async def run_patcher_agent(
+    pr: PRData,
+    selected_findings: list[Finding],
+    llm: LLMJsonClient,
+    previous_patch: PatchProposal | None = None,
+    human_feedback: str | None = None,
+    revision: int = 1,
+) -> PatchProposal:
+    """Generate or revise a unified diff patch addressing selected findings."""
+    findings_json = json.dumps([f.model_dump() for f in selected_findings], indent=2)
+    sections = [
+        _format_pr_context(pr),
+        f"Selected Findings:\n{findings_json}",
+    ]
+    if previous_patch is not None:
+        sections.append(f"Previous Patch (revision {previous_patch.revision}):\n{previous_patch.unified_diff}")
+    if human_feedback:
+        sections.append(f"Human Feedback:\n{human_feedback}")
+    user_prompt = "\n\n".join(sections)
+
+    raw = await llm.complete_json(_PATCHER_SYSTEM_PROMPT, user_prompt, tier="strong")
+    try:
+        data = json.loads(extract_json_payload(raw))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object.")
+        if data.get("addressed_finding_ids") is None or data.get("addressed_finding_ids") == []:
+            data["addressed_finding_ids"] = [f.id for f in selected_findings]
+        data["revision"] = revision
+        return PatchProposal.model_validate(data)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise ValueError(f"Patcher agent returned invalid JSON: {exc}") from exc
