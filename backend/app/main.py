@@ -16,18 +16,25 @@ from app.workflow.checkpointer import (
     create_postgres_checkpointer,
 )
 from app.workflow.routes import router as workflow_router
+from app.workflow.state import OpenAIJsonClient
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    llm_client = OpenAIJsonClient()
+    app.state.llm_client = llm_client
+    app.state.active_threads = set()
     database_url = os.getenv("DATABASE_URL")
-    if database_url:
-        async with create_postgres_checkpointer(database_url) as saver:
-            app.state.checkpointer = saver
+    try:
+        if database_url:
+            async with create_postgres_checkpointer(database_url) as saver:
+                app.state.checkpointer = saver
+                yield
+        else:
+            app.state.checkpointer = create_memory_checkpointer()
             yield
-    else:
-        app.state.checkpointer = create_memory_checkpointer()
-        yield
+    finally:
+        await llm_client.aclose()
 
 
 app = FastAPI(title="PR Guardian API", version="0.2.0", lifespan=lifespan)

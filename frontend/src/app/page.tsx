@@ -181,7 +181,8 @@ export default function HomePage() {
   }
 
   async function consumeStream(
-    streamFactory: (signal: AbortSignal) => AsyncGenerator<WorkflowSSEEvent>
+    streamFactory: (signal: AbortSignal) => AsyncGenerator<WorkflowSSEEvent>,
+    onFailure?: () => void
   ) {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -302,25 +303,37 @@ export default function HomePage() {
           terminalReceived = true;
           setError(ev.data.message);
           setStatus("Failed");
-          setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
-          setActiveStage(null);
-          setPausedStage(null);
+          if (onFailure) {
+            onFailure();
+          } else {
+            setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
+            setActiveStage(null);
+            setPausedStage(null);
+          }
         }
       }
 
       if (!terminalReceived && !controller.signal.aborted) {
         setError("Stream ended unexpectedly before reaching a checkpoint.");
         setStatus("Failed");
-        setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
-        setActiveStage(null);
+        if (onFailure) {
+          onFailure();
+        } else {
+          setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
+          setActiveStage(null);
+        }
       }
     } catch (err) {
       if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Request failed");
       setStatus("Failed");
-      setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
-      setActiveStage(null);
-      setPausedStage(null);
+      if (onFailure) {
+        onFailure();
+      } else {
+        setFailedStage((prev) => prev ?? lastStageRef.current ?? "triage");
+        setActiveStage(null);
+        setPausedStage(null);
+      }
     } finally {
       setLoading(false);
     }
@@ -335,6 +348,19 @@ export default function HomePage() {
 
   async function handleResume(payload: ResumePayload) {
     if (loading || !threadId) return;
+    const prevInterrupt = interrupt;
+    const prevPausedStage = pausedStage;
+    const prevCompletedStages = completedStages;
+    const prevLastStage = lastStageRef.current;
+
+    const restoreOnFailure = () => {
+      setInterrupt(prevInterrupt);
+      setPausedStage(prevPausedStage);
+      setCompletedStages(prevCompletedStages);
+      setActiveStage(null);
+      lastStageRef.current = prevLastStage;
+    };
+
     if (payload.breakpoint === "select_findings") {
       lastStageRef.current = "hitl_select";
       if (payload.action === "continue") {
@@ -356,8 +382,9 @@ export default function HomePage() {
     setPausedStage(null);
     setInterrupt(null);
     setStatus("Resuming workflow...");
-    await consumeStream((signal) =>
-      resumeWorkflowStream(threadId, payload, signal)
+    await consumeStream(
+      (signal) => resumeWorkflowStream(threadId, payload, signal),
+      restoreOnFailure
     );
   }
 

@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ValidationError
@@ -80,6 +81,30 @@ async def run_triage_agent(pr: PRData, llm: LLMJsonClient) -> TriagePlan:
         raise ValueError(f"Triage agent returned invalid JSON: {exc}") from exc
 
 
+def _extract_diff_files(diff: str) -> set[str]:
+    files: set[str] = set()
+    for line in diff.splitlines():
+        m_git = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
+        if m_git:
+            files.add(m_git.group(1).strip())
+            files.add(m_git.group(2).strip())
+            continue
+        if line.startswith(("+++ b/", "--- a/")):
+            files.add(line[6:].strip())
+    return files
+
+
+def _evidence_matches_diff(evidence: str, diff_lines_norm: set[str], raw_diff: str) -> bool:
+    ev_strip = evidence.strip()
+    if ev_strip in raw_diff:
+        return True
+    for line in ev_strip.splitlines():
+        norm = line.lstrip("+- \t").strip()
+        if norm and norm in diff_lines_norm:
+            return True
+    return False
+
+
 async def run_reviewer_agent(
     pr: PRData,
     triage: TriagePlan,
@@ -108,10 +133,23 @@ async def run_reviewer_agent(
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
         raise ValueError(f"Reviewer agent ({role}) returned invalid JSON: {exc}") from exc
 
+    diff_files = _extract_diff_files(pr.diff)
+    diff_lines_norm = {
+        line.lstrip("+- \t").strip()
+        for line in pr.diff.splitlines()
+        if line.lstrip("+- \t").strip()
+    }
+
     grounded: list[Finding] = []
     for cand in candidates:
-        # Evidence Gate: drop ungrounded findings lacking file path or evidence snippet.
-        if not cand.file_path.strip() or not cand.evidence.strip():
+        fp = cand.file_path.strip()
+        ev = cand.evidence.strip()
+        # Evidence Gate: drop ungrounded findings lacking file path, diff match, or verbatim evidence.
+        if not fp or not ev:
+            continue
+        if diff_files and fp not in diff_files:
+            continue
+        if not _evidence_matches_diff(ev, diff_lines_norm, pr.diff):
             continue
         grounded.append(
             Finding(

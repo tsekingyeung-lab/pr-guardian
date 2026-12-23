@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from psycopg_pool import AsyncConnectionPool
 
 
 def create_memory_checkpointer() -> MemorySaver:
@@ -14,11 +15,21 @@ def create_memory_checkpointer() -> MemorySaver:
 async def create_postgres_checkpointer(
     database_url: str,
 ) -> AsyncIterator[AsyncPostgresSaver]:
-    """Open an AsyncPostgresSaver, ensure checkpoint tables exist, and yield it.
+    """Open a pooled AsyncPostgresSaver, ensure checkpoint tables exist, and yield it.
 
-    Note: On Windows, callers using psycopg async should configure
-    ``asyncio.WindowsSelectorEventLoopPolicy`` before running the event loop.
+    Note: On Windows, use ``python run_server.py`` so ``WindowsSelectorEventLoopPolicy``
+    is configured before uvicorn creates the event loop.
     """
-    async with AsyncPostgresSaver.from_conn_string(database_url) as saver:
+    pool = AsyncConnectionPool(
+        conninfo=database_url,
+        open=False,
+        max_size=10,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+    )
+    await pool.open()
+    try:
+        saver = AsyncPostgresSaver(pool)
         await saver.setup()
         yield saver
+    finally:
+        await pool.close()

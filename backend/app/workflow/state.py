@@ -1,3 +1,4 @@
+import json
 import operator
 import os
 import re
@@ -105,9 +106,23 @@ class OpenAIJsonClient:
         return resp.choices[0].message.content or ""
 
 
+    async def aclose(self) -> None:
+        if self._client is not None:
+            await self._client.close()
+            self._client = None
+
+
 def extract_json_payload(raw: str) -> str:
-    """Extract raw JSON from an LLM response, stripping optional markdown code fences."""
+    """Extract raw JSON from an LLM response, preserving embedded triple backticks."""
     text = raw.strip()
+    try:
+        json.loads(text)
+        return text
+    except json.JSONDecodeError:
+        pass
+    outer = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```$", text, re.DOTALL | re.IGNORECASE)
+    if outer:
+        return outer.group(1).strip()
     fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL | re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()

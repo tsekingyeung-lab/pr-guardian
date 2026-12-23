@@ -220,3 +220,103 @@ async def test_workflow_api_404_and_invalid_url():
             assert "Invalid GitHub PR URL" in events[-1][1]["message"]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_extract_json_payload_preserves_embedded_triple_backticks():
+    from app.workflow.state import extract_json_payload
+
+    raw = '{"explanation": "Use:\\n```python\\nx = 1\\n```", "summary": "ok"}'
+    parsed = json.loads(extract_json_payload(raw))
+    assert parsed["summary"] == "ok"
+    assert "```python" in parsed["explanation"]
+
+
+@pytest.mark.asyncio
+async def test_workflow_api_concurrent_resume_returns_409_and_hides_internal_errors():
+    import asyncio
+
+    saver = create_memory_checkpointer()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def triage(pr: PRData, llm):
+        return TriagePlan(summary="ok", focus_files=["a.py"], risk_areas=["logic"])
+
+    async def review(pr: PRData, triage_plan: TriagePlan, role: str, llm):
+        if role == "correctness":
+            return [
+                Finding(
+                    id="correctness-1",
+                    agent="correctness",
+                    file_path="a.py",
+                    line=1,
+                    severity="high",
+                    title="Bug",
+                    evidence="x = 1",
+                    explanation="exp",
+                    suggestion="fix",
+                )
+            ]
+        return []
+
+    def dedup(findings: list[Finding]) -> list[Finding]:
+        return findings
+
+    async def slow_patch(pr, selected, llm, previous_patch=None, human_feedback=None, revision=1):
+        started.set()
+        await gate.wait()
+        raise RuntimeError("SECRET_DB_PASSWORD_LEAK")
+
+    async def fake_fetcher(url: str) -> PRData:
+        return PRData(owner="o", repo="r", number=9, title="T", diff="@@ -1 +1 @@\n+x = 1")
+
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: saver
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_workflow_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_workflow_handlers] = lambda: AgentHandlers(
+        triage=triage, review=review, deduplicate=dedup, patch=slow_patch
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_start = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": "https://github.com/o/r/pull/9"},
+            )
+            thread_id = _parse_sse(r_start.text)[0][1]["thread_id"]
+
+            async def first_resume():
+                return await client.post(
+                    f"/api/workflows/{thread_id}/resume",
+                    json={
+                        "breakpoint": "select_findings",
+                        "selected_finding_ids": ["correctness-1"],
+                        "action": "continue",
+                    },
+                )
+
+            task1 = asyncio.create_task(first_resume())
+            await started.wait()
+
+            # Concurrent second resume while first is running -> 409 Conflict
+            r_race = await client.post(
+                f"/api/workflows/{thread_id}/resume",
+                json={
+                    "breakpoint": "select_findings",
+                    "selected_finding_ids": ["correctness-1"],
+                    "action": "continue",
+                },
+            )
+            assert r_race.status_code == 409
+
+            # Release first resume -> internal error must NOT leak raw exception text
+            gate.set()
+            r_err = await task1
+            events = _parse_sse(r_err.text)
+            assert events[-1][0] == "error"
+            assert "SECRET_DB_PASSWORD_LEAK" not in events[-1][1]["message"]
+            assert "internal error" in events[-1][1]["message"].lower()
+    finally:
+        app.dependency_overrides.clear()

@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal
@@ -13,6 +14,7 @@ from app.github_client import GitHubFetchError, PRData, fetch_pr_data
 from app.workflow.graph import AgentHandlers, build_pr_graph
 from app.workflow.state import LLMJsonClient, OpenAIJsonClient
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/workflows", tags=["workflows"])
 
 _SSE_HEADERS = {
@@ -37,8 +39,20 @@ def get_workflow_checkpointer(request: Request) -> BaseCheckpointSaver:
     return request.app.state.checkpointer
 
 
-def get_workflow_llm() -> LLMJsonClient:
-    return OpenAIJsonClient()
+def get_workflow_llm(request: Request) -> LLMJsonClient:
+    client = getattr(request.app.state, "llm_client", None)
+    if client is None:
+        client = OpenAIJsonClient()
+        request.app.state.llm_client = client
+    return client
+
+
+def _get_active_threads(request: Request) -> set[str]:
+    active = getattr(request.app.state, "active_threads", None)
+    if active is None:
+        active = set()
+        request.app.state.active_threads = active
+    return active
 
 
 def get_workflow_fetcher() -> Callable[[str], Awaitable[PRData]]:
@@ -159,8 +173,9 @@ async def start_workflow(
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
             yield _format_sse("error", {"message": str(exc)})
-        except Exception as exc:
-            yield _format_sse("error", {"message": f"Workflow failed: {exc}"})
+        except Exception:
+            logger.exception("Workflow %s failed", thread_id)
+            yield _format_sse("error", {"message": "Workflow failed due to an internal error."})
 
     return StreamingResponse(
         event_generator(),
@@ -196,10 +211,18 @@ async def get_workflow_state(
 async def resume_workflow(
     thread_id: str,
     req: ResumeWorkflowRequest,
+    request: Request,
     checkpointer: BaseCheckpointSaver = Depends(get_workflow_checkpointer),
     llm: LLMJsonClient = Depends(get_workflow_llm),
     handlers: AgentHandlers | None = Depends(get_workflow_handlers),
 ) -> StreamingResponse:
+    active_threads = _get_active_threads(request)
+    if thread_id in active_threads:
+        raise HTTPException(
+            status_code=409,
+            detail="Workflow thread is already resuming",
+        )
+
     config = {"configurable": {"thread_id": thread_id}}
     graph = build_pr_graph(llm, checkpointer, handlers=handlers)
     snapshot = await graph.aget_state(config)
@@ -235,6 +258,8 @@ async def resume_workflow(
             "feedback": req.feedback,
         }
 
+    active_threads.add(thread_id)
+
     async def event_generator() -> AsyncIterator[str]:
         try:
             async for frame in _stream_graph_execution(
@@ -243,8 +268,11 @@ async def resume_workflow(
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
             yield _format_sse("error", {"message": str(exc)})
-        except Exception as exc:
-            yield _format_sse("error", {"message": f"Resume failed: {exc}"})
+        except Exception:
+            logger.exception("Resume failed for workflow %s", thread_id)
+            yield _format_sse("error", {"message": "Resume failed due to an internal error."})
+        finally:
+            active_threads.discard(thread_id)
 
     return StreamingResponse(
         event_generator(),

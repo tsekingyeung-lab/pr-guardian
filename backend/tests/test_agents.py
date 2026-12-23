@@ -209,6 +209,47 @@ async def test_run_reviewer_agent_invalid_json_raises_value_error():
         await run_reviewer_agent(_sample_pr(), _sample_triage(), "correctness", llm)
 
 
+async def test_run_reviewer_agent_evidence_gate_rejects_fabricated_path_and_snippet():
+    payload = """{
+        "findings": [
+            {
+                "file_path": "app/nonexistent.py",
+                "line": 1,
+                "severity": "high",
+                "title": "Hallucinated file",
+                "evidence": "return eval(token)",
+                "explanation": "File is not in diff",
+                "suggestion": "Drop me"
+            },
+            {
+                "file_path": "app/auth.py",
+                "line": 2,
+                "severity": "high",
+                "title": "Hallucinated snippet",
+                "evidence": "os.system(user_input)",
+                "explanation": "Snippet is not in diff",
+                "suggestion": "Drop me"
+            },
+            {
+                "file_path": "app/auth.py",
+                "line": 4,
+                "severity": "high",
+                "title": "Real eval issue",
+                "evidence": "return eval(token)",
+                "explanation": "Real finding in diff",
+                "suggestion": "Remove eval"
+            }
+        ]
+    }"""
+    llm = FakeLLMClient([payload])
+
+    findings = await run_reviewer_agent(_sample_pr(), _sample_triage(), "security", llm)
+
+    assert len(findings) == 1
+    assert findings[0].title == "Real eval issue"
+    assert findings[0].id == "security-1"
+
+
 def test_deduplicate_findings_keeps_highest_severity_and_sorts():
     f_low = _sample_finding(
         finding_id="correctness-2",

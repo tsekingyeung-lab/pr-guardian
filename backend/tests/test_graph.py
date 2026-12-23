@@ -366,19 +366,19 @@ async def test_non_reviewable_diff_short_circuits_triage_and_reviewers(diff: str
     assert rec["patch_calls"] == []
 
 
-async def test_create_postgres_checkpointer_calls_setup():
+async def test_create_postgres_checkpointer_uses_pool_and_calls_setup():
+    fake_pool = AsyncMock()
     fake_saver = AsyncMock()
 
-    @asynccontextmanager
-    async def fake_from_conn_string(url: str):
-        fake_saver.conn_url = url
-        yield fake_saver
-
-    with patch(
-        "app.workflow.checkpointer.AsyncPostgresSaver.from_conn_string",
-        side_effect=fake_from_conn_string,
+    with (
+        patch("app.workflow.checkpointer.AsyncConnectionPool", return_value=fake_pool) as mock_pool_cls,
+        patch("app.workflow.checkpointer.AsyncPostgresSaver", return_value=fake_saver) as mock_saver_cls,
     ):
         async with create_postgres_checkpointer("postgresql://user:pass@localhost/db") as saver:
             assert saver is fake_saver
-            assert saver.conn_url == "postgresql://user:pass@localhost/db"
+            mock_pool_cls.assert_called_once()
+            assert mock_pool_cls.call_args.kwargs["conninfo"] == "postgresql://user:pass@localhost/db"
+            mock_saver_cls.assert_called_once_with(fake_pool)
+            fake_pool.open.assert_awaited_once()
             fake_saver.setup.assert_awaited_once()
+        fake_pool.close.assert_awaited_once()
