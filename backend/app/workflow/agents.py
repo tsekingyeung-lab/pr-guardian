@@ -6,6 +6,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.github_client import PRData
 from app.workflow.state import (
+    ASTContext,
     Finding,
     LLMJsonClient,
     PatchProposal,
@@ -68,9 +69,53 @@ def _format_pr_context(pr: PRData) -> str:
     return f"PR: {pr.owner}/{pr.repo}#{pr.number} - {pr.title}{note}\n\nDiff:\n{pr.diff}"
 
 
-async def run_triage_agent(pr: PRData, llm: LLMJsonClient) -> TriagePlan:
+def _format_ast_context(ast_context: ASTContext | None) -> str:
+    if ast_context is None:
+        return ""
+    if not (
+        ast_context.modified_symbols
+        or ast_context.callers
+        or ast_context.related_tests
+    ):
+        return ""
+
+    parts: list[str] = ["AST Context:"]
+    if ast_context.truncated:
+        parts.append("[Note: AST context was truncated to fit budget.]")
+    if ast_context.modified_symbols:
+        parts.append("Modified Symbols:")
+        for sym in ast_context.modified_symbols:
+            parts.append(
+                f"- {sym.kind} {sym.symbol_name} ({sym.file_path}:{sym.start_line}-{sym.end_line})\n"
+                f"{sym.source}"
+            )
+    if ast_context.callers:
+        parts.append("Cross-File Callers:")
+        for ref in ast_context.callers:
+            parts.append(
+                f"- {ref.symbol_name} at {ref.file_path}:{ref.line}: {ref.snippet}"
+            )
+    if ast_context.related_tests:
+        parts.append("Related Test Files:")
+        for test in ast_context.related_tests:
+            line = f"- {test.file_path} ({test.reason})"
+            if test.excerpt:
+                line += f"\n{test.excerpt}"
+            parts.append(line)
+    return "\n\n".join(parts)
+
+
+async def run_triage_agent(
+    pr: PRData,
+    llm: LLMJsonClient,
+    ast_context: ASTContext | None = None,
+) -> TriagePlan:
     """Analyze a PR diff with the fast LLM tier and produce a TriagePlan."""
-    user_prompt = _format_pr_context(pr)
+    sections = [_format_pr_context(pr)]
+    ast_text = _format_ast_context(ast_context)
+    if ast_text:
+        sections.append(ast_text)
+    user_prompt = "\n\n".join(sections)
     raw = await llm.complete_json(_TRIAGE_SYSTEM_PROMPT, user_prompt, tier="fast")
     try:
         data = json.loads(extract_json_payload(raw))
@@ -110,13 +155,18 @@ async def run_reviewer_agent(
     triage: TriagePlan,
     role: ReviewerRole,
     llm: LLMJsonClient,
+    ast_context: ASTContext | None = None,
 ) -> list[Finding]:
     """Run a specialist reviewer agent and enforce the mandatory Evidence Gate."""
     system_prompt = _REVIEWER_SYSTEM_PROMPTS[role]
-    user_prompt = (
-        f"Triage Plan:\n{triage.model_dump_json(indent=2)}\n\n"
-        f"{_format_pr_context(pr)}"
-    )
+    sections = [
+        f"Triage Plan:\n{triage.model_dump_json(indent=2)}",
+        _format_pr_context(pr),
+    ]
+    ast_text = _format_ast_context(ast_context)
+    if ast_text:
+        sections.append(ast_text)
+    user_prompt = "\n\n".join(sections)
     raw = await llm.complete_json(system_prompt, user_prompt, tier="strong")
     try:
         parsed = json.loads(extract_json_payload(raw))
@@ -185,6 +235,8 @@ async def run_patcher_agent(
     previous_patch: PatchProposal | None = None,
     human_feedback: str | None = None,
     revision: int = 1,
+    ast_context: ASTContext | None = None,
+    sandbox_error_log: str | None = None,
 ) -> PatchProposal:
     """Generate or revise a unified diff patch addressing selected findings."""
     findings_json = json.dumps([f.model_dump() for f in selected_findings], indent=2)
@@ -192,10 +244,18 @@ async def run_patcher_agent(
         _format_pr_context(pr),
         f"Selected Findings:\n{findings_json}",
     ]
+    ast_text = _format_ast_context(ast_context)
+    if ast_text:
+        sections.append(ast_text)
     if previous_patch is not None:
         sections.append(f"Previous Patch (revision {previous_patch.revision}):\n{previous_patch.unified_diff}")
     if human_feedback:
         sections.append(f"Human Feedback:\n{human_feedback}")
+    if sandbox_error_log:
+        sections.append(
+            "Sandbox Verification Failure Log (fix these errors in your patch):\n"
+            f"{sandbox_error_log}"
+        )
     user_prompt = "\n\n".join(sections)
 
     raw = await llm.complete_json(_PATCHER_SYSTEM_PROMPT, user_prompt, tier="strong")

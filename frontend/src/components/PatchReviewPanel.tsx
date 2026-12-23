@@ -1,17 +1,183 @@
 "use client";
 
 import { useRef, useState } from "react";
-import type { PatchProposal } from "@/lib/workflowApi";
+import type {
+  PatchProposal,
+  SandboxCheckStep,
+  SandboxResult,
+} from "@/lib/workflowApi";
 
 interface PatchReviewPanelProps {
   patch: PatchProposal;
   revision: number;
   maxRevisions: number;
   previousFeedback?: string | null;
+  sandboxResult?: SandboxResult | null;
   busy?: boolean;
   onApprove: (feedback?: string) => void;
   onRequestRevision: (feedback: string) => void;
   onAbort: () => void;
+}
+
+const SANDBOX_STATUS_META: Record<
+  SandboxResult["status"],
+  { label: string; badge: string }
+> = {
+  passed: {
+    label: "Passed",
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  },
+  passed_no_tests: {
+    label: "Passed (No Tests)",
+    badge: "border-sky-500/40 bg-sky-500/15 text-sky-300",
+  },
+  failed: {
+    label: "Failed",
+    badge: "border-red-500/40 bg-red-500/15 text-red-300",
+  },
+  missing_dependency: {
+    label: "Missing Dependency",
+    badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  },
+  sandbox_unavailable: {
+    label: "Sandbox Unavailable",
+    badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  },
+};
+
+const STEP_STATUS_META: Record<
+  SandboxCheckStep["status"],
+  { label: string; chip: string }
+> = {
+  passed: {
+    label: "passed",
+    chip: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+  },
+  passed_no_tests: {
+    label: "no tests",
+    chip: "border-sky-500/40 bg-sky-500/10 text-sky-300",
+  },
+  failed: {
+    label: "failed",
+    chip: "border-red-500/40 bg-red-500/10 text-red-300",
+  },
+  skipped: {
+    label: "skipped",
+    chip: "border-slate-700 bg-slate-900 text-slate-400",
+  },
+};
+
+function formatAttemptLabel(result: SandboxResult): string {
+  const attempts = typeof result.attempts === "number" ? result.attempts : 0;
+  if (attempts === 0) return "Not run";
+  if (attempts === 1) {
+    return result.status === "passed" || result.status === "passed_no_tests"
+      ? "Verified in 1 attempt"
+      : "1 attempt";
+  }
+  return `Auto-retried ${attempts - 1}x (${attempts} attempts)`;
+}
+
+export function SandboxStatusBadge({ result }: { result: SandboxResult }) {
+  const meta =
+    SANDBOX_STATUS_META[result.status] ??
+    SANDBOX_STATUS_META.sandbox_unavailable;
+  const label =
+    result.status === "missing_dependency" && result.missing_module
+      ? `${meta.label}: ${result.missing_module}`
+      : meta.label;
+  return (
+    <span
+      className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${meta.badge}`}
+    >
+      Sandbox: {label}
+    </span>
+  );
+}
+
+export function SandboxVerificationReport({
+  sandboxResult,
+}: {
+  sandboxResult: SandboxResult;
+}) {
+  const meta =
+    SANDBOX_STATUS_META[sandboxResult.status] ??
+    SANDBOX_STATUS_META.sandbox_unavailable;
+  const steps = Array.isArray(sandboxResult.steps) ? sandboxResult.steps : [];
+
+  return (
+    <div className="space-y-3 rounded-md border border-slate-800 bg-slate-950/60 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          Sandbox Verification Report
+        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-[11px] font-medium text-slate-300">
+            {formatAttemptLabel(sandboxResult)}
+          </span>
+          <span
+            className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${meta.badge}`}
+          >
+            {sandboxResult.status === "missing_dependency" &&
+            sandboxResult.missing_module
+              ? `${meta.label} (${sandboxResult.missing_module})`
+              : meta.label}
+          </span>
+        </div>
+      </div>
+
+      {sandboxResult.status === "sandbox_unavailable" && (
+        <div className="rounded-md border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-xs font-medium text-amber-200">
+          ⚠️ Docker 沙盒未啟用，此 Patch 未經測試驗證
+        </div>
+      )}
+
+      {sandboxResult.status === "missing_dependency" && (
+        <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+          Missing Python module:{" "}
+          <span className="font-mono font-semibold text-amber-100">
+            {sandboxResult.missing_module || "unknown"}
+          </span>
+        </div>
+      )}
+
+      {sandboxResult.message && (
+        <p className="text-xs text-slate-300">{sandboxResult.message}</p>
+      )}
+
+      {steps.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          {steps.map((step, idx) => {
+            const stepMeta =
+              STEP_STATUS_META[step.status] ?? STEP_STATUS_META.skipped;
+            return (
+              <span
+                key={`${step.name}-${idx}`}
+                className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] ${stepMeta.chip}`}
+              >
+                <span className="font-semibold">{step.name}</span>
+                <span className="opacity-80">{stepMeta.label}</span>
+                {step.exit_code !== null && step.exit_code !== undefined && (
+                  <span className="opacity-70">(exit {step.exit_code})</span>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {sandboxResult.logs && (
+        <details className="rounded border border-slate-800 bg-slate-950">
+          <summary className="cursor-pointer px-3 py-2 text-xs font-medium text-slate-300 hover:text-white">
+            View Sandbox Terminal Logs
+          </summary>
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words border-t border-slate-800 p-3 font-mono text-[11px] leading-5 text-slate-300">
+            {sandboxResult.logs}
+          </pre>
+        </details>
+      )}
+    </div>
+  );
 }
 
 function getDiffLineClass(line: string): string {
@@ -59,6 +225,7 @@ export default function PatchReviewPanel({
   revision,
   maxRevisions,
   previousFeedback,
+  sandboxResult,
   busy = false,
   onApprove,
   onRequestRevision,
@@ -139,6 +306,10 @@ export default function PatchReviewPanel({
             </div>
           )}
       </div>
+
+      {sandboxResult && (
+        <SandboxVerificationReport sandboxResult={sandboxResult} />
+      )}
 
       <div>
         <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">

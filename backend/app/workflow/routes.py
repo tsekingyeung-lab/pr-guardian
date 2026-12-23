@@ -10,8 +10,9 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import Command
 from pydantic import BaseModel
 
+from app.context.workspace import WorkspaceManager
 from app.github_client import GitHubFetchError, PRData, fetch_pr_data
-from app.workflow.graph import AgentHandlers, build_pr_graph
+from app.workflow.graph import AgentHandlers, _default_handlers, build_pr_graph
 from app.workflow.state import LLMJsonClient, OpenAIJsonClient
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,14 @@ def get_workflow_handlers() -> AgentHandlers | None:
     return None
 
 
+def get_workspace_manager(request: Request) -> WorkspaceManager:
+    wm = getattr(request.app.state, "workspace_manager", None)
+    if wm is None:
+        wm = WorkspaceManager()
+        request.app.state.workspace_manager = wm
+    return wm
+
+
 def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -82,7 +91,19 @@ def _summarize_node_update(node_name: str, update: Any) -> dict[str, Any]:
         return {"node": node_name, "status": "done"}
     status = str(update.get("status", "done"))
     summary: str | None = None
-    if node_name == "triage" and isinstance(update.get("triage"), dict):
+    if node_name == "extract_context":
+        ctx = update.get("ast_context")
+        if isinstance(ctx, dict):
+            if ctx.get("error"):
+                summary = f"AST context unavailable: {ctx['error']}"
+            else:
+                syms = len(ctx.get("modified_symbols", []))
+                callers = len(ctx.get("callers", []))
+                tests = len(ctx.get("related_tests", []))
+                summary = f"Extracted {syms} symbol(s), {callers} caller(s), {tests} test file(s)"
+        elif status == "completed_no_findings":
+            summary = "No reviewable code changes"
+    elif node_name == "triage" and isinstance(update.get("triage"), dict):
         summary = update["triage"].get("summary")
     elif node_name in ("review_correctness", "review_security"):
         count = len(update.get("raw_findings", []))
@@ -94,6 +115,16 @@ def _summarize_node_update(node_name: str, update: Any) -> dict[str, Any]:
     elif node_name == "patcher":
         rev = update.get("patch_revision")
         summary = f"Generated patch revision {rev}" if rev else "Generated patch"
+    elif node_name == "sandbox_verify":
+        res = update.get("sandbox_result")
+        if isinstance(res, dict):
+            sb_status = res.get("status", "unknown")
+            attempts = res.get("attempts", 0)
+            if sb_status == "sandbox_unavailable":
+                summary = "Sandbox unavailable — Docker not running"
+            else:
+                summary = f"Sandbox {sb_status} (attempt {attempts})"
+        status = "sandbox_verified"
     payload: dict[str, Any] = {"node": node_name, "status": status}
     if summary:
         payload["summary"] = summary
@@ -105,6 +136,7 @@ async def _stream_graph_execution(
     input_value: Any,
     config: dict[str, Any],
     thread_id: str,
+    workspace_manager: WorkspaceManager | None = None,
 ) -> AsyncIterator[str]:
     async for chunk in graph.astream(input_value, config=config, stream_mode="updates"):
         if not isinstance(chunk, dict):
@@ -126,6 +158,11 @@ async def _stream_graph_execution(
             },
         )
     else:
+        if workspace_manager is not None:
+            try:
+                workspace_manager.cleanup(thread_id)
+            except Exception:
+                logger.exception("Failed to clean up workspace for thread %s", thread_id)
         values = dict(snapshot.values) if snapshot.values else {}
         yield _format_sse(
             "complete",
@@ -144,6 +181,7 @@ async def start_workflow(
     llm: LLMJsonClient = Depends(get_workflow_llm),
     fetcher: Callable[[str], Awaitable[PRData]] = Depends(get_workflow_fetcher),
     handlers: AgentHandlers | None = Depends(get_workflow_handlers),
+    workspace_manager: WorkspaceManager = Depends(get_workspace_manager),
 ) -> StreamingResponse:
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
@@ -160,16 +198,28 @@ async def start_workflow(
                     "truncated": pr.truncated,
                 },
             )
-            graph = build_pr_graph(llm, checkpointer, handlers=handlers)
+            effective_handlers = (
+                handlers
+                if handlers is not None
+                else _default_handlers(workspace_manager=workspace_manager)
+            )
+            graph = build_pr_graph(llm, checkpointer, handlers=effective_handlers)
             initial_state = {
                 "thread_id": thread_id,
                 "pr_url": req.pr_url,
                 "pr_data": pr.model_dump(),
                 "raw_findings": [],
                 "patch_revision": 0,
+                "sandbox_retries": 0,
                 "status": "started",
             }
-            async for frame in _stream_graph_execution(graph, initial_state, config, thread_id):
+            async for frame in _stream_graph_execution(
+                graph,
+                initial_state,
+                config,
+                thread_id,
+                workspace_manager=workspace_manager,
+            ):
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
             yield _format_sse("error", {"message": str(exc)})
@@ -215,6 +265,7 @@ async def resume_workflow(
     checkpointer: BaseCheckpointSaver = Depends(get_workflow_checkpointer),
     llm: LLMJsonClient = Depends(get_workflow_llm),
     handlers: AgentHandlers | None = Depends(get_workflow_handlers),
+    workspace_manager: WorkspaceManager = Depends(get_workspace_manager),
 ) -> StreamingResponse:
     active_threads = _get_active_threads(request)
     if thread_id in active_threads:
@@ -224,7 +275,12 @@ async def resume_workflow(
         )
 
     config = {"configurable": {"thread_id": thread_id}}
-    graph = build_pr_graph(llm, checkpointer, handlers=handlers)
+    effective_handlers = (
+        handlers
+        if handlers is not None
+        else _default_handlers(workspace_manager=workspace_manager)
+    )
+    graph = build_pr_graph(llm, checkpointer, handlers=effective_handlers)
     snapshot = await graph.aget_state(config)
     if not snapshot.values:
         raise HTTPException(status_code=404, detail="Workflow thread not found")
@@ -263,7 +319,11 @@ async def resume_workflow(
     async def event_generator() -> AsyncIterator[str]:
         try:
             async for frame in _stream_graph_execution(
-                graph, Command(resume=resume_payload), config, thread_id
+                graph,
+                Command(resume=resume_payload),
+                config,
+                thread_id,
+                workspace_manager=workspace_manager,
             ):
                 yield frame
         except (ValueError, GitHubFetchError) as exc:

@@ -26,9 +26,64 @@ export interface PatchProposal {
   revision: number;
 }
 
+export const AST_CONTEXT_CHAR_BUDGET = 24_000;
+
+export interface ASTSymbolContext {
+  file_path: string;
+  symbol_name: string;
+  kind: "function" | "class" | "method";
+  start_line: number;
+  end_line: number;
+  source: string;
+}
+
+export interface CallerReference {
+  symbol_name: string;
+  file_path: string;
+  line: number;
+  snippet: string;
+}
+
+export interface RelatedTestFile {
+  file_path: string;
+  reason: string;
+  excerpt: string;
+}
+
+export interface ASTContext {
+  modified_symbols: ASTSymbolContext[];
+  callers: CallerReference[];
+  related_tests: RelatedTestFile[];
+  total_chars: number;
+  truncated: boolean;
+  error: string | null;
+}
+
+export interface SandboxCheckStep {
+  name: "git_apply" | "ruff" | "pytest";
+  status: "passed" | "failed" | "skipped" | "passed_no_tests";
+  exit_code: number | null;
+  output: string;
+}
+
+export interface SandboxResult {
+  status:
+    | "passed"
+    | "passed_no_tests"
+    | "failed"
+    | "missing_dependency"
+    | "sandbox_unavailable";
+  attempts: number;
+  steps: SandboxCheckStep[];
+  logs: string;
+  missing_module: string | null;
+  message: string;
+}
+
 export interface SelectFindingsPayload {
   triage?: TriagePlan;
   findings: WorkflowFinding[];
+  ast_context?: ASTContext | null;
   message?: string;
 }
 
@@ -37,6 +92,7 @@ export interface ApprovePatchPayload {
   revision: number;
   max_revisions: number;
   previous_feedback?: string | null;
+  sandbox_result?: SandboxResult | null;
   message?: string;
 }
 

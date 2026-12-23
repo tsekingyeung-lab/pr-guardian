@@ -1,3 +1,5 @@
+import inspect
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -10,27 +12,71 @@ from langgraph.types import interrupt
 from app.github_client import PRData
 from app.reviewer import _is_non_reviewable_diff
 from app.workflow.state import (
+    ASTContext,
     Finding,
     LLMJsonClient,
     MAX_PATCH_REVISIONS,
+    MAX_SANDBOX_RETRIES,
     PatchProposal,
+    SandboxResult,
     TriagePlan,
     WorkflowState,
 )
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def _parse_modified_py_files(unified_diff: str) -> list[str]:
+    files: list[str] = []
+    seen: set[str] = set()
+    for line in unified_diff.splitlines():
+        path: str | None = None
+        if line.startswith("+++ b/"):
+            path = line[6:].strip()
+        elif line.startswith("+++ ") and line[4:].strip() != "/dev/null":
+            raw = line[4:].strip()
+            path = raw[2:] if raw.startswith("b/") else raw
+        else:
+            m = re.match(r"^diff --git a/.+? b/(.+)$", line)
+            if m:
+                path = m.group(1).strip()
+        if path and path.endswith(".py") and path not in seen:
+            seen.add(path)
+            files.append(path)
+    return files
+
+
 @dataclass(frozen=True)
 class AgentHandlers:
-    triage: Callable[[PRData, LLMJsonClient], Awaitable[TriagePlan]]
-    review: Callable[
-        [PRData, TriagePlan, Literal["correctness", "security"], LLMJsonClient],
-        Awaitable[list[Finding]],
-    ]
+    triage: Callable[..., Awaitable[TriagePlan]]
+    review: Callable[..., Awaitable[list[Finding]]]
     deduplicate: Callable[[list[Finding]], list[Finding]]
     patch: Callable[..., Awaitable[PatchProposal]]
+    extract_context: (
+        Callable[[str, PRData], Awaitable[tuple[str | None, ASTContext]]] | None
+    ) = None
+    verify_sandbox: (
+        Callable[
+            [str, PRData, PatchProposal, ASTContext | None],
+            Awaitable[SandboxResult],
+        ]
+        | None
+    ) = None
 
 
-def _default_handlers() -> AgentHandlers:
+def _default_handlers(workspace_manager: Any | None = None) -> AgentHandlers:
+    from app.context.ast_extractor import extract_ast_context
+    from app.context.workspace import WorkspaceManager
+    from app.sandbox.runner import DockerSandboxRunner
     from app.workflow.agents import (
         deduplicate_findings,
         run_patcher_agent,
@@ -38,12 +84,73 @@ def _default_handlers() -> AgentHandlers:
         run_triage_agent,
     )
 
+    wm = workspace_manager if workspace_manager is not None else WorkspaceManager()
+
+    async def default_extract_context(
+        thread_id: str, pr: PRData
+    ) -> tuple[str | None, ASTContext]:
+        if not pr.clone_url:
+            return None, ASTContext(error="PR metadata did not include a clone URL.")
+        try:
+            repo_dir = await wm.ensure_repo(
+                thread_id, pr.clone_url, head_sha=pr.head_sha
+            )
+            ctx = extract_ast_context(repo_dir, pr.diff)
+            return str(repo_dir), ctx
+        except Exception as exc:
+            return None, ASTContext(error=str(exc))
+
+    async def default_verify_sandbox(
+        thread_id: str,
+        pr: PRData,
+        patch: PatchProposal,
+        ast_context: ASTContext | None,
+    ) -> SandboxResult:
+        if not pr.clone_url:
+            return SandboxResult(
+                status="sandbox_unavailable",
+                attempts=0,
+                message="PR clone URL unavailable; patch was not verified in a sandbox.",
+            )
+        try:
+            repo_dir = await wm.ensure_repo(
+                thread_id, pr.clone_url, head_sha=pr.head_sha
+            )
+        except Exception as exc:
+            return SandboxResult(
+                status="sandbox_unavailable",
+                attempts=0,
+                message=f"Repository checkout failed: {exc}",
+            )
+        related_tests = (
+            [t.file_path for t in ast_context.related_tests]
+            if ast_context and ast_context.related_tests
+            else None
+        )
+        modified_files = _parse_modified_py_files(patch.unified_diff) or None
+        runner = DockerSandboxRunner()
+        return await runner.verify_patch(
+            repo_dir,
+            patch.unified_diff,
+            related_tests=related_tests,
+            modified_files=modified_files,
+        )
+
     return AgentHandlers(
         triage=run_triage_agent,
         review=run_reviewer_agent,
         deduplicate=deduplicate_findings,
         patch=run_patcher_agent,
+        extract_context=default_extract_context,
+        verify_sandbox=default_verify_sandbox,
     )
+
+
+def _load_ast_context(state: WorkflowState) -> ASTContext | None:
+    raw = state.get("ast_context")
+    if isinstance(raw, dict):
+        return ASTContext.model_validate(raw)
+    return None
 
 
 def build_pr_graph(
@@ -54,11 +161,37 @@ def build_pr_graph(
     """Build and compile the stateful PR Guardian review & patch LangGraph."""
     h = handlers if handlers is not None else _default_handlers()
 
+    async def extract_context_node(state: WorkflowState) -> dict[str, Any]:
+        pr = PRData.model_validate(state["pr_data"])
+        if _is_non_reviewable_diff(pr.diff):
+            return {"deduped_findings": [], "status": "completed_no_findings"}
+        if h.extract_context is None:
+            return {
+                "workspace_path": None,
+                "ast_context": ASTContext().model_dump(),
+                "status": "context_extracted",
+            }
+        thread_id = state.get("thread_id", "default")
+        ws_path, ctx = await h.extract_context(thread_id, pr)
+        return {
+            "workspace_path": ws_path,
+            "ast_context": ctx.model_dump(),
+            "status": "context_extracted",
+        }
+
+    def route_after_extract(state: WorkflowState) -> str:
+        if state.get("status") == "completed_no_findings":
+            return END
+        return "triage"
+
     async def triage_node(state: WorkflowState) -> dict[str, Any]:
         pr = PRData.model_validate(state["pr_data"])
         if _is_non_reviewable_diff(pr.diff):
             return {"deduped_findings": [], "status": "completed_no_findings"}
-        triage_plan = await h.triage(pr, llm)
+        kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(h.triage, "ast_context"):
+            kwargs["ast_context"] = _load_ast_context(state)
+        triage_plan = await h.triage(pr, llm, **kwargs)
         return {"triage": triage_plan.model_dump(), "status": "triaged"}
 
     def route_after_triage(state: WorkflowState) -> str | list[str]:
@@ -70,7 +203,10 @@ def build_pr_graph(
         async def review_node(state: WorkflowState) -> dict[str, Any]:
             pr = PRData.model_validate(state["pr_data"])
             triage_plan = TriagePlan.model_validate(state["triage"])
-            findings = await h.review(pr, triage_plan, role, llm)
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(h.review, "ast_context"):
+                kwargs["ast_context"] = _load_ast_context(state)
+            findings = await h.review(pr, triage_plan, role, llm, **kwargs)
             return {"raw_findings": [f.model_dump() for f in findings]}
 
         return review_node
@@ -97,6 +233,7 @@ def build_pr_graph(
                 "breakpoint": "select_findings",
                 "triage": state.get("triage"),
                 "findings": deduped,
+                "ast_context": state.get("ast_context"),
             }
         )
         if resume_val.get("action") == "abort":
@@ -121,7 +258,12 @@ def build_pr_graph(
 
     async def patcher_node(state: WorkflowState) -> dict[str, Any]:
         pr = PRData.model_validate(state["pr_data"])
-        revision = state.get("patch_revision", 0) + 1
+        error_log = state.get("sandbox_error_log")
+        if error_log:
+            # Auto-repair retries must not consume a human patch_revision.
+            revision = state.get("patch_revision", 1)
+        else:
+            revision = state.get("patch_revision", 0) + 1
         findings_by_id = {
             f["id"]: Finding.model_validate(f)
             for f in state.get("deduped_findings", [])
@@ -135,20 +277,65 @@ def build_pr_graph(
         previous_patch = (
             PatchProposal.model_validate(state["patch"]) if state.get("patch") else None
         )
-        proposal = await h.patch(
-            pr,
-            selected_findings,
-            llm,
-            previous_patch=previous_patch,
-            human_feedback=state.get("human_feedback"),
-            revision=revision,
-        )
+        kwargs: dict[str, Any] = {
+            "previous_patch": previous_patch,
+            "human_feedback": state.get("human_feedback"),
+            "revision": revision,
+        }
+        if _accepts_kwarg(h.patch, "ast_context"):
+            kwargs["ast_context"] = _load_ast_context(state)
+        if _accepts_kwarg(h.patch, "sandbox_error_log"):
+            kwargs["sandbox_error_log"] = error_log
+        proposal = await h.patch(pr, selected_findings, llm, **kwargs)
         return {
             "patch": proposal.model_dump(),
             "patch_revision": revision,
             "human_feedback": None,
+            "sandbox_error_log": None,
             "status": "patch_generated",
         }
+
+    async def sandbox_verify_node(state: WorkflowState) -> dict[str, Any]:
+        pr = PRData.model_validate(state["pr_data"])
+        patch = PatchProposal.model_validate(state["patch"])
+        ast_ctx = _load_ast_context(state)
+        thread_id = state.get("thread_id", "default")
+        retries = state.get("sandbox_retries", 0)
+
+        if h.verify_sandbox is None:
+            result = SandboxResult(
+                status="sandbox_unavailable",
+                attempts=0,
+                message="Sandbox verification not configured.",
+            )
+        else:
+            result = await h.verify_sandbox(thread_id, pr, patch, ast_ctx)
+
+        if result.status != "sandbox_unavailable":
+            result = result.model_copy(update={"attempts": retries + 1})
+
+        if result.status == "failed" and retries < MAX_SANDBOX_RETRIES:
+            return {
+                "sandbox_result": result.model_dump(),
+                "sandbox_retries": retries + 1,
+                "sandbox_error_log": result.logs or result.message or "Sandbox verification failed.",
+                "status": "sandbox_verified",
+            }
+        return {
+            "sandbox_result": result.model_dump(),
+            "sandbox_error_log": None,
+            "status": "sandbox_verified",
+        }
+
+    def route_after_sandbox(state: WorkflowState) -> str:
+        sb = state.get("sandbox_result")
+        if (
+            isinstance(sb, dict)
+            and sb.get("status") == "failed"
+            and state.get("sandbox_error_log")
+        ):
+            return "patcher"
+        return "hitl_approve_patch"
 
     async def hitl_approve_patch_node(state: WorkflowState) -> dict[str, Any]:
         revision = state.get("patch_revision", 1)
@@ -158,6 +345,7 @@ def build_pr_graph(
                 "patch": state.get("patch"),
                 "revision": revision,
                 "max_revisions": MAX_PATCH_REVISIONS,
+                "sandbox_result": state.get("sandbox_result"),
             }
         )
         decision = resume_val.get("decision")
@@ -171,6 +359,8 @@ def build_pr_graph(
             return {
                 "decision": "reject",
                 "human_feedback": resume_val.get("feedback", ""),
+                "sandbox_retries": 0,
+                "sandbox_error_log": None,
                 "status": "revision_requested",
             }
         raise ValueError(f"Unsupported patch decision: {decision!r}")
@@ -181,15 +371,22 @@ def build_pr_graph(
         return END
 
     graph = StateGraph(WorkflowState)
+    graph.add_node("extract_context", extract_context_node)
     graph.add_node("triage", triage_node)
     graph.add_node("review_correctness", make_review_node("correctness"))
     graph.add_node("review_security", make_review_node("security"))
     graph.add_node("aggregate_findings", aggregate_findings_node)
     graph.add_node("hitl_select_findings", hitl_select_findings_node)
     graph.add_node("patcher", patcher_node)
+    graph.add_node("sandbox_verify", sandbox_verify_node)
     graph.add_node("hitl_approve_patch", hitl_approve_patch_node)
 
-    graph.add_edge(START, "triage")
+    graph.add_edge(START, "extract_context")
+    graph.add_conditional_edges(
+        "extract_context",
+        route_after_extract,
+        ["triage", END],
+    )
     graph.add_conditional_edges(
         "triage",
         route_after_triage,
@@ -207,7 +404,12 @@ def build_pr_graph(
         route_after_select,
         ["patcher", END],
     )
-    graph.add_edge("patcher", "hitl_approve_patch")
+    graph.add_edge("patcher", "sandbox_verify")
+    graph.add_conditional_edges(
+        "sandbox_verify",
+        route_after_sandbox,
+        ["patcher", "hitl_approve_patch"],
+    )
     graph.add_conditional_edges(
         "hitl_approve_patch",
         route_after_approve,

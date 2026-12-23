@@ -7,7 +7,15 @@ from app.workflow.agents import (
     run_reviewer_agent,
     run_triage_agent,
 )
-from app.workflow.state import Finding, PatchProposal, TriagePlan
+from app.workflow.state import (
+    ASTContext,
+    ASTSymbolContext,
+    CallerReference,
+    Finding,
+    PatchProposal,
+    RelatedTestFile,
+    TriagePlan,
+)
 
 
 class FakeLLMClient:
@@ -379,3 +387,77 @@ async def test_run_patcher_agent_invalid_json_raises_value_error():
 
     with pytest.raises(ValueError, match="Patcher agent returned invalid JSON"):
         await run_patcher_agent(_sample_pr(), [_sample_finding()], llm)
+
+
+def _sample_ast_context() -> ASTContext:
+    return ASTContext(
+        modified_symbols=[
+            ASTSymbolContext(
+                file_path="app/auth.py",
+                symbol_name="verify",
+                kind="function",
+                start_line=1,
+                end_line=4,
+                source="def verify(token):\n    return eval(token)",
+            )
+        ],
+        callers=[
+            CallerReference(
+                symbol_name="verify",
+                file_path="app/routes.py",
+                line=18,
+                snippet="ok = verify(req.token)",
+            )
+        ],
+        related_tests=[
+            RelatedTestFile(
+                file_path="tests/test_auth.py",
+                reason="matching test filename",
+                excerpt="def test_verify():\n    assert not verify('bad')",
+            )
+        ],
+        total_chars=120,
+        truncated=True,
+    )
+
+
+async def test_agents_inject_ast_context_and_sandbox_error_log():
+    ast_ctx = _sample_ast_context()
+
+    triage_llm = FakeLLMClient(
+        ['{"summary": "Auth change", "focus_files": ["app/auth.py"], "risk_areas": ["security"]}']
+    )
+    await run_triage_agent(_sample_pr(), triage_llm, ast_context=ast_ctx)
+    triage_prompt = triage_llm.calls[0]["user_prompt"]
+    assert "AST Context:" in triage_prompt
+    assert "verify" in triage_prompt
+    assert "app/routes.py:18" in triage_prompt
+    assert "tests/test_auth.py" in triage_prompt
+    assert "truncated" in triage_prompt.lower()
+
+    rev_llm = FakeLLMClient(['{"findings": []}'])
+    await run_reviewer_agent(
+        _sample_pr(), _sample_triage(), "security", rev_llm, ast_context=ast_ctx
+    )
+    rev_prompt = rev_llm.calls[0]["user_prompt"]
+    assert "AST Context:" in rev_prompt
+    assert "ok = verify(req.token)" in rev_prompt
+
+    patch_llm = FakeLLMClient(
+        [
+            '{"unified_diff": "--- a/app/auth.py\\n+++ b/app/auth.py\\n", '
+            '"explanation": "Fixes syntax and undefined name.", '
+            '"addressed_finding_ids": ["security-1"]}'
+        ]
+    )
+    await run_patcher_agent(
+        _sample_pr(),
+        [_sample_finding("security-1", "security")],
+        patch_llm,
+        ast_context=ast_ctx,
+        sandbox_error_log="E999 SyntaxError: invalid syntax at app/auth.py:4",
+    )
+    patch_prompt = patch_llm.calls[0]["user_prompt"]
+    assert "AST Context:" in patch_prompt
+    assert "Sandbox Verification Failure Log" in patch_prompt
+    assert "E999 SyntaxError: invalid syntax at app/auth.py:4" in patch_prompt

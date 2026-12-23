@@ -5,6 +5,7 @@ export type StageId =
   | "review"
   | "hitl_select"
   | "patcher"
+  | "sandbox_verify"
   | "hitl_approve"
   | "complete";
 
@@ -18,6 +19,7 @@ const STAGES: StageDef[] = [
   { id: "review", label: "Parallel Review" },
   { id: "hitl_select", label: "HITL #1: Select" },
   { id: "patcher", label: "Patcher" },
+  { id: "sandbox_verify", label: "Sandbox Verify" },
   { id: "hitl_approve", label: "HITL #2: Approve" },
   { id: "complete", label: "Complete" },
 ];
@@ -91,14 +93,14 @@ export default function WorkflowStepper({
       aria-label="Workflow progress"
       className="rounded-lg border border-slate-800 bg-slate-900/70 p-4"
     >
-      <ol className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
         {STAGES.map((stage, idx) => {
           const state = getStageState(stage.id);
           const styles = STATE_STYLES[state];
           return (
             <li key={stage.id} className="flex items-center gap-2">
               <div
-                className={`flex w-full items-center gap-2.5 rounded-md border px-2.5 py-2 transition-colors ${styles.container}`}
+                className={`flex w-full items-center gap-2 rounded-md border px-2 py-2 transition-colors ${styles.container}`}
               >
                 <span
                   className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold ${styles.dot}`}

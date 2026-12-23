@@ -1,10 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { TriagePlan, WorkflowFinding } from "@/lib/workflowApi";
+import AstContextCard from "@/components/AstContextCard";
+import type {
+  ASTContext,
+  TriagePlan,
+  WorkflowFinding,
+} from "@/lib/workflowApi";
 
 interface FindingsSelectorProps {
   triage?: TriagePlan;
+  astContext?: ASTContext | null;
   findings: WorkflowFinding[];
   busy?: boolean;
   onContinue: (selectedIds: string[]) => void;
@@ -34,6 +40,7 @@ function defaultSelectedIds(findings: WorkflowFinding[]): Set<string> {
 
 export default function FindingsSelector({
   triage,
+  astContext,
   findings,
   busy = false,
   onContinue,
@@ -150,6 +157,8 @@ export default function FindingsSelector({
           )}
         </div>
       )}
+
+      {astContext && <AstContextCard astContext={astContext} />}
 
       <div className="space-y-3">
         {findings.length === 0 ? (

@@ -1,8 +1,11 @@
 "use client";
 
 import { FormEvent, useEffect, useRef, useState } from "react";
+import AstContextCard from "@/components/AstContextCard";
 import FindingsSelector from "@/components/FindingsSelector";
 import PatchReviewPanel, {
+  SandboxStatusBadge,
+  SandboxVerificationReport,
   UnifiedDiffView,
 } from "@/components/PatchReviewPanel";
 import WorkflowStepper, { type StageId } from "@/components/WorkflowStepper";
@@ -10,8 +13,10 @@ import {
   resumeWorkflowStream,
   startWorkflowStream,
   type ApprovePatchPayload,
+  type ASTContext,
   type PatchProposal,
   type ResumePayload,
+  type SandboxResult,
   type SelectFindingsPayload,
   type TriagePlan,
   type WorkflowCompleteData,
@@ -37,7 +42,14 @@ interface InterruptState {
 
 function mapNodeToStage(node: string): StageId | null {
   const n = node.toLowerCase();
-  if (n.includes("triage") || n.includes("fetch")) return "triage";
+  if (
+    n.includes("triage") ||
+    n.includes("fetch") ||
+    n.includes("extract_context") ||
+    n.includes("context")
+  ) {
+    return "triage";
+  }
   if (
     n.includes("correctness") ||
     n.includes("security") ||
@@ -48,11 +60,35 @@ function mapNodeToStage(node: string): StageId | null {
     return "review";
   }
   if (n.includes("select")) return "hitl_select";
+  if (n.includes("sandbox") || n.includes("verify")) return "sandbox_verify";
   if (n.includes("patch")) return "patcher";
   if (n.includes("approve")) return "hitl_approve";
   if (n.includes("complete") || n.includes("final")) return "complete";
   return null;
 }
+
+const COMPLETED_NODE_STATUSES = new Set([
+  "completed",
+  "complete",
+  "done",
+  "finished",
+  "context_extracted",
+  "triaged",
+  "reviewed",
+  "findings_selected",
+  "patch_generated",
+  "sandbox_verified",
+  "approved",
+  "completed_no_findings",
+  "completed_no_fixes",
+]);
+
+const FAILED_NODE_STATUSES = new Set([
+  "failed",
+  "error",
+  "aborted",
+  "max_revisions_reached",
+]);
 
 const COMPLETE_STATUS_META: Record<
   string,
@@ -98,9 +134,11 @@ function parseSelectPayload(
       : []
   ) as WorkflowFinding[];
   const triage = raw.triage as TriagePlan | undefined;
+  const astContext =
+    (raw.ast_context as ASTContext | null | undefined) ?? null;
   const message =
     typeof raw.message === "string" ? raw.message : undefined;
-  return { triage, findings, message };
+  return { triage, findings, ast_context: astContext, message };
 }
 
 function parseApprovePayload(
@@ -118,6 +156,8 @@ function parseApprovePayload(
     typeof raw.max_revisions === "number" ? raw.max_revisions : 3;
   const previousFeedback =
     typeof raw.previous_feedback === "string" ? raw.previous_feedback : null;
+  const sandboxResult =
+    (raw.sandbox_result as SandboxResult | null | undefined) ?? null;
   const message =
     typeof raw.message === "string" ? raw.message : undefined;
   return {
@@ -125,6 +165,7 @@ function parseApprovePayload(
     revision,
     max_revisions: maxRevisions,
     previous_feedback: previousFeedback,
+    sandbox_result: sandboxResult,
     message,
   };
 }
@@ -213,15 +254,21 @@ export default function HomePage() {
           if (stage) {
             lastStageRef.current = stage;
             const st = ev.data.status.toLowerCase();
-            if (
-              st === "completed" ||
-              st === "complete" ||
-              st === "done" ||
-              st === "finished"
-            ) {
+            if (COMPLETED_NODE_STATUSES.has(st)) {
               markCompleted([stage]);
               setActiveStage((curr) => (curr === stage ? null : curr));
-            } else if (st === "failed" || st === "error") {
+              if (st === "patch_generated") {
+                setActiveStage("sandbox_verify");
+              }
+            } else if (st === "revision_requested") {
+              setCompletedStages((prev) =>
+                prev.filter(
+                  (s) => s !== "hitl_approve" && s !== "sandbox_verify"
+                )
+              );
+              setActiveStage("patcher");
+              setPausedStage(null);
+            } else if (FAILED_NODE_STATUSES.has(st)) {
               setFailedStage(stage);
               setActiveStage(null);
             } else {
@@ -246,7 +293,13 @@ export default function HomePage() {
               selectPayload: parseSelectPayload(rawPayload),
             });
           } else if (ev.data.breakpoint === "approve_patch") {
-            markCompleted(["triage", "review", "hitl_select", "patcher"]);
+            markCompleted([
+              "triage",
+              "review",
+              "hitl_select",
+              "patcher",
+              "sandbox_verify",
+            ]);
             lastStageRef.current = "hitl_approve";
             setActiveStage(null);
             setPausedStage("hitl_approve");
@@ -272,6 +325,7 @@ export default function HomePage() {
               "review",
               "hitl_select",
               "patcher",
+              "sandbox_verify",
               "hitl_approve",
               "complete",
             ]);
@@ -291,6 +345,7 @@ export default function HomePage() {
               "review",
               "hitl_select",
               "patcher",
+              "sandbox_verify",
               "hitl_approve",
             ]);
             setFailedStage("complete");
@@ -374,7 +429,7 @@ export default function HomePage() {
         setActiveStage("complete");
       } else if (payload.decision === "reject") {
         setCompletedStages((prev) =>
-          prev.filter((s) => s !== "hitl_approve")
+          prev.filter((s) => s !== "hitl_approve" && s !== "sandbox_verify")
         );
         setActiveStage("patcher");
       }
@@ -390,6 +445,11 @@ export default function HomePage() {
 
   const finalPatch =
     (completeData?.state?.patch as PatchProposal | null | undefined) ?? null;
+  const finalSandboxResult =
+    (completeData?.state?.sandbox_result as SandboxResult | null | undefined) ??
+    null;
+  const finalAstContext =
+    (completeData?.state?.ast_context as ASTContext | null | undefined) ?? null;
   const completeMeta = completeData
     ? COMPLETE_STATUS_META[completeData.status] ?? {
         label: completeData.status,
@@ -406,8 +466,8 @@ export default function HomePage() {
             PR Guardian
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
-            Phase 2 — Stateful Multi-Agent Review &amp; Human-in-the-Loop Patch
-            Workflow
+            Phase 3 — AST Context, Docker Sandbox Verification &amp;
+            Human-in-the-Loop Patch Workflow
           </p>
         </div>
         {threadId && (
@@ -493,6 +553,7 @@ export default function HomePage() {
         interrupt.selectPayload && (
           <FindingsSelector
             triage={interrupt.selectPayload.triage}
+            astContext={interrupt.selectPayload.ast_context}
             findings={interrupt.selectPayload.findings}
             busy={loading}
             onContinue={(selectedIds) =>
@@ -519,6 +580,7 @@ export default function HomePage() {
             revision={interrupt.approvePayload.revision}
             maxRevisions={interrupt.approvePayload.max_revisions}
             previousFeedback={interrupt.approvePayload.previous_feedback}
+            sandboxResult={interrupt.approvePayload.sandbox_result}
             busy={loading}
             onApprove={(feedback) =>
               handleResume({
@@ -549,13 +611,24 @@ export default function HomePage() {
             <h2 className="text-lg font-semibold text-white">
               Workflow Summary
             </h2>
-            <span
-              className={`rounded-full border px-3 py-1 text-xs font-semibold ${completeMeta.badge}`}
-            >
-              {completeMeta.label}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {finalSandboxResult && (
+                <SandboxStatusBadge result={finalSandboxResult} />
+              )}
+              <span
+                className={`rounded-full border px-3 py-1 text-xs font-semibold ${completeMeta.badge}`}
+              >
+                {completeMeta.label}
+              </span>
+            </div>
           </div>
           <p className="text-sm text-slate-300">{completeMeta.description}</p>
+
+          {finalSandboxResult && (
+            <SandboxVerificationReport sandboxResult={finalSandboxResult} />
+          )}
+
+          {finalAstContext && <AstContextCard astContext={finalAstContext} />}
 
           {completeData.status === "approved" && finalPatch && (
             <div className="space-y-3 border-t border-slate-800 pt-4">

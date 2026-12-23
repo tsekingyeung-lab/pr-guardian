@@ -12,8 +12,15 @@ from app.workflow.routes import (
     get_workflow_fetcher,
     get_workflow_handlers,
     get_workflow_llm,
+    get_workspace_manager,
 )
-from app.workflow.state import Finding, PatchProposal, TriagePlan
+from app.workflow.state import (
+    ASTContext,
+    Finding,
+    PatchProposal,
+    SandboxResult,
+    TriagePlan,
+)
 
 
 class DummyLLM:
@@ -90,6 +97,8 @@ def test_default_handlers_resolve_agents_module():
     assert callable(handlers.review)
     assert callable(handlers.deduplicate)
     assert callable(handlers.patch)
+    assert callable(handlers.extract_context)
+    assert callable(handlers.verify_sandbox)
 
 
 @pytest.mark.asyncio
@@ -318,5 +327,86 @@ async def test_workflow_api_concurrent_resume_returns_409_and_hides_internal_err
             assert events[-1][0] == "error"
             assert "SECRET_DB_PASSWORD_LEAK" not in events[-1][1]["message"]
             assert "internal error" in events[-1][1]["message"].lower()
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_workflow_api_emits_phase3_events_and_cleans_workspace_only_on_complete():
+    class FakeWorkspaceManager:
+        def __init__(self):
+            self.cleaned: list[str] = []
+
+        def cleanup(self, thread_id: str) -> None:
+            self.cleaned.append(thread_id)
+
+    saver = create_memory_checkpointer()
+    fake_wm = FakeWorkspaceManager()
+    patch_calls: list[dict] = []
+    base = _make_fake_handlers(patch_calls)
+
+    async def extract_context(thread_id: str, pr: PRData):
+        return f"/tmp/{thread_id}", ASTContext(total_chars=42)
+
+    async def verify_sandbox(thread_id: str, pr: PRData, patch: PatchProposal, ast_context):
+        return SandboxResult(status="passed", attempts=1, message="All checks passed")
+
+    handlers = AgentHandlers(
+        triage=base.triage,
+        review=base.review,
+        deduplicate=base.deduplicate,
+        patch=base.patch,
+        extract_context=extract_context,
+        verify_sandbox=verify_sandbox,
+    )
+
+    async def fake_fetcher(url: str) -> PRData:
+        return PRData(owner="o", repo="r", number=12, title="Phase 3 PR", diff="@@ -1 +1 @@\n+user.token.strip()")
+
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: saver
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_workflow_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_workflow_handlers] = lambda: handlers
+    app.dependency_overrides[get_workspace_manager] = lambda: fake_wm
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_start = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": "https://github.com/o/r/pull/12"},
+            )
+            events = _parse_sse(r_start.text)
+            thread_id = events[0][1]["thread_id"]
+            node_events = {d["node"]: d for ev, d in events if ev == "node"}
+            assert node_events["extract_context"]["status"] == "context_extracted"
+            assert events[-1][0] == "interrupt"
+            assert events[-1][1]["payload"]["ast_context"]["total_chars"] == 42
+            assert fake_wm.cleaned == []
+
+            r_sel = await client.post(
+                f"/api/workflows/{thread_id}/resume",
+                json={
+                    "breakpoint": "select_findings",
+                    "selected_finding_ids": ["correctness-1"],
+                    "action": "continue",
+                },
+            )
+            sel_events = _parse_sse(r_sel.text)
+            sel_nodes = {d["node"]: d for ev, d in sel_events if ev == "node"}
+            assert sel_nodes["sandbox_verify"]["status"] == "sandbox_verified"
+            assert sel_events[-1][0] == "interrupt"
+            assert sel_events[-1][1]["payload"]["sandbox_result"]["status"] == "passed"
+            assert fake_wm.cleaned == []
+
+            r_app = await client.post(
+                f"/api/workflows/{thread_id}/resume",
+                json={"breakpoint": "approve_patch", "decision": "approve"},
+            )
+            app_events = _parse_sse(r_app.text)
+            assert app_events[-1][0] == "complete"
+            assert app_events[-1][1]["state"]["sandbox_result"]["status"] == "passed"
+            assert fake_wm.cleaned == [thread_id]
     finally:
         app.dependency_overrides.clear()

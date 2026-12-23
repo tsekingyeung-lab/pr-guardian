@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.context.workspace import WorkspaceManager
 from app.github_client import GitHubFetchError, PRData, fetch_pr_data
 from app.reviewer import LLMStreamClient, OpenAIStreamClient, stream_pr_review
 from app.workflow.checkpointer import (
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     llm_client = OpenAIJsonClient()
     app.state.llm_client = llm_client
     app.state.active_threads = set()
+    app.state.workspace_manager = WorkspaceManager()
     database_url = os.getenv("DATABASE_URL")
     try:
         if database_url:

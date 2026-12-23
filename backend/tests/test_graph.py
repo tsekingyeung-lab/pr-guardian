@@ -12,9 +12,13 @@ from app.workflow.checkpointer import (
 )
 from app.workflow.graph import AgentHandlers, build_pr_graph
 from app.workflow.state import (
+    ASTContext,
+    ASTSymbolContext,
     Finding,
     MAX_PATCH_REVISIONS,
+    MAX_SANDBOX_RETRIES,
     PatchProposal,
+    SandboxResult,
     TriagePlan,
 )
 
@@ -382,3 +386,238 @@ async def test_create_postgres_checkpointer_uses_pool_and_calls_setup():
             fake_pool.open.assert_awaited_once()
             fake_saver.setup.assert_awaited_once()
         fake_pool.close.assert_awaited_once()
+
+
+async def test_extract_context_feeds_ast_into_breakpoint1_and_agents():
+    seen_ast: dict[str, ASTContext | None] = {}
+    sample_ctx = ASTContext(
+        modified_symbols=[
+            ASTSymbolContext(
+                file_path="app.py",
+                symbol_name="greet",
+                kind="function",
+                start_line=1,
+                end_line=2,
+                source="def greet():\n    return 'hi'",
+            )
+        ],
+        total_chars=28,
+    )
+
+    async def extract_context(thread_id: str, pr: PRData):
+        return f"/tmp/{thread_id}", sample_ctx
+
+    async def triage(pr: PRData, llm: Any, ast_context: ASTContext | None = None):
+        seen_ast["triage"] = ast_context
+        return TriagePlan(summary="ok", focus_files=["app.py"], risk_areas=["logic"])
+
+    async def review(
+        pr: PRData,
+        triage_plan: TriagePlan,
+        role: Literal["correctness", "security"],
+        llm: Any,
+        ast_context: ASTContext | None = None,
+    ):
+        seen_ast[f"review_{role}"] = ast_context
+        return _sample_findings(role)
+
+    async def patch_fn(
+        pr: PRData,
+        selected_findings: list[Finding],
+        llm: Any,
+        previous_patch: PatchProposal | None = None,
+        human_feedback: str | None = None,
+        revision: int = 1,
+        ast_context: ASTContext | None = None,
+        sandbox_error_log: str | None = None,
+    ):
+        seen_ast["patch"] = ast_context
+        return PatchProposal(
+            unified_diff="--- a/app.py\n+++ b/app.py\n",
+            explanation="fix",
+            addressed_finding_ids=[f.id for f in selected_findings],
+            revision=revision,
+        )
+
+    async def verify_sandbox(thread_id, pr, patch, ast_context):
+        return SandboxResult(status="passed", attempts=1, message="OK")
+
+    graph = build_pr_graph(
+        FakeLLM(),
+        create_memory_checkpointer(),
+        handlers=AgentHandlers(
+            triage=triage,
+            review=review,
+            deduplicate=lambda fs: fs,
+            patch=patch_fn,
+            extract_context=extract_context,
+            verify_sandbox=verify_sandbox,
+        ),
+    )
+    cfg = _config("ctx-flow")
+    out1 = await graph.ainvoke(_initial_state(_sample_pr(), "ctx-flow"), config=cfg)
+    bp1 = out1["__interrupt__"][0].value
+    assert bp1["ast_context"]["modified_symbols"][0]["symbol_name"] == "greet"
+    assert out1["workspace_path"] == "/tmp/ctx-flow"
+    assert seen_ast["triage"] == sample_ctx
+    assert seen_ast["review_correctness"] == sample_ctx
+    assert seen_ast["review_security"] == sample_ctx
+
+    out2 = await graph.ainvoke(
+        Command(resume={"selected_finding_ids": ["c-1"]}), config=cfg
+    )
+    bp2 = out2["__interrupt__"][0].value
+    assert seen_ast["patch"] == sample_ctx
+    assert bp2["sandbox_result"]["status"] == "passed"
+    assert bp2["sandbox_result"]["attempts"] == 1
+
+
+async def test_sandbox_verify_auto_retry_preserves_human_patch_revision():
+    patch_calls: list[dict[str, Any]] = []
+    sb_calls = 0
+
+    async def patch_fn(
+        pr,
+        selected_findings,
+        llm,
+        previous_patch=None,
+        human_feedback=None,
+        revision=1,
+        ast_context=None,
+        sandbox_error_log=None,
+    ):
+        patch_calls.append(
+            {
+                "revision": revision,
+                "sandbox_error_log": sandbox_error_log,
+                "human_feedback": human_feedback,
+            }
+        )
+        return PatchProposal(
+            unified_diff=f"--- a/app.py\n+++ b/app.py\n# attempt {len(patch_calls)}\n",
+            explanation="fix",
+            addressed_finding_ids=[f.id for f in selected_findings],
+            revision=revision,
+        )
+
+    async def verify_sandbox(thread_id, pr, patch, ast_context):
+        nonlocal sb_calls
+        sb_calls += 1
+        if sb_calls == 1:
+            return SandboxResult(
+                status="failed",
+                attempts=1,
+                logs="FAILED test_app.py::test_greet - AssertionError",
+                message="pytest failed",
+            )
+        return SandboxResult(status="passed", attempts=1, logs="1 passed", message="OK")
+
+    base = _make_handlers()
+    handlers = AgentHandlers(
+        triage=base.triage,
+        review=base.review,
+        deduplicate=base.deduplicate,
+        patch=patch_fn,
+        verify_sandbox=verify_sandbox,
+    )
+    graph = build_pr_graph(FakeLLM(), create_memory_checkpointer(), handlers=handlers)
+    cfg = _config("sb-retry")
+    await graph.ainvoke(_initial_state(_sample_pr(), "sb-retry"), config=cfg)
+    out2 = await graph.ainvoke(
+        Command(resume={"selected_finding_ids": ["c-1"]}), config=cfg
+    )
+    bp2 = out2["__interrupt__"][0].value
+    assert sb_calls == 2
+    assert len(patch_calls) == 2
+    assert patch_calls[0]["revision"] == 1
+    assert patch_calls[0]["sandbox_error_log"] is None
+    assert patch_calls[1]["revision"] == 1
+    assert "AssertionError" in patch_calls[1]["sandbox_error_log"]
+    assert bp2["revision"] == 1
+    assert bp2["sandbox_result"]["status"] == "passed"
+    assert bp2["sandbox_result"]["attempts"] == 2
+
+    # Human reject resets sandbox_retries and increments human patch_revision to 2.
+    out3 = await graph.ainvoke(
+        Command(resume={"decision": "reject", "feedback": "Simplify."}), config=cfg
+    )
+    bp2_rev2 = out3["__interrupt__"][0].value
+    assert bp2_rev2["revision"] == 2
+    assert bp2_rev2["sandbox_result"]["attempts"] == 1
+    assert patch_calls[2]["human_feedback"] == "Simplify."
+
+
+async def test_sandbox_verify_hits_max_retries_cap_and_surfaces_failure():
+    sb_calls = 0
+
+    async def verify_sandbox(thread_id, pr, patch, ast_context):
+        nonlocal sb_calls
+        sb_calls += 1
+        return SandboxResult(
+            status="failed",
+            attempts=1,
+            logs=f"error attempt {sb_calls}",
+            message="failed",
+        )
+
+    base = _make_handlers()
+    handlers = AgentHandlers(
+        triage=base.triage,
+        review=base.review,
+        deduplicate=base.deduplicate,
+        patch=base.patch,
+        verify_sandbox=verify_sandbox,
+    )
+    graph = build_pr_graph(FakeLLM(), create_memory_checkpointer(), handlers=handlers)
+    cfg = _config("sb-cap")
+    await graph.ainvoke(_initial_state(_sample_pr(), "sb-cap"), config=cfg)
+    out = await graph.ainvoke(
+        Command(resume={"selected_finding_ids": ["c-1"]}), config=cfg
+    )
+    bp2 = out["__interrupt__"][0].value
+    assert sb_calls == MAX_SANDBOX_RETRIES + 1
+    assert bp2["revision"] == 1
+    assert bp2["sandbox_result"]["status"] == "failed"
+    assert bp2["sandbox_result"]["attempts"] == MAX_SANDBOX_RETRIES + 1
+    assert f"error attempt {MAX_SANDBOX_RETRIES + 1}" in bp2["sandbox_result"]["logs"]
+
+
+@pytest.mark.parametrize(
+    ("sb_status", "expected_attempts"),
+    [
+        ("sandbox_unavailable", 0),
+        ("passed_no_tests", 1),
+        ("missing_dependency", 1),
+    ],
+)
+async def test_sandbox_terminal_statuses_skip_retry(sb_status: str, expected_attempts: int):
+    sb_calls = 0
+
+    async def verify_sandbox(thread_id, pr, patch, ast_context):
+        nonlocal sb_calls
+        sb_calls += 1
+        return SandboxResult(
+            status=sb_status,  # type: ignore[arg-type]
+            attempts=0 if sb_status == "sandbox_unavailable" else 1,
+            missing_module="boto3" if sb_status == "missing_dependency" else None,
+            message=sb_status,
+        )
+
+    base = _make_handlers()
+    handlers = AgentHandlers(
+        triage=base.triage,
+        review=base.review,
+        deduplicate=base.deduplicate,
+        patch=base.patch,
+        verify_sandbox=verify_sandbox,
+    )
+    graph = build_pr_graph(FakeLLM(), create_memory_checkpointer(), handlers=handlers)
+    cfg = _config(f"sb-{sb_status}")
+    await graph.ainvoke(_initial_state(_sample_pr(), f"sb-{sb_status}"), config=cfg)
+    out = await graph.ainvoke(
+        Command(resume={"selected_finding_ids": ["c-1"]}), config=cfg
+    )
+    bp2 = out["__interrupt__"][0].value
+    assert sb_calls == 1
+    assert bp2["sandbox_result"]["status"] == sb_status
+    assert bp2["sandbox_result"]["attempts"] == expected_attempts
