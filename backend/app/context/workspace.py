@@ -92,11 +92,22 @@ class WorkspaceManager:
         return candidate
 
     async def _run_git(self, args: list[str], timeout_sec: float, step_label: str) -> None:
+        hardening_args = (
+            "-c",
+            "credential.helper=",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+        )
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         proc = await asyncio.create_subprocess_exec(
             "git",
+            *hardening_args,
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
         )
         try:
             _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)

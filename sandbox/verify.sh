@@ -3,6 +3,7 @@ set -u
 
 REPO_DIR="${REPO_DIR:-/repo}"
 PATCH_FILE="${PATCH_FILE:-/patch/fix.patch}"
+RELATED_TESTS_FILE="${RELATED_TESTS_FILE:-/patch/related_tests.txt}"
 WORK_DIR="${WORK_DIR:-/work}"
 
 if [ ! -d "$REPO_DIR" ]; then
@@ -61,7 +62,7 @@ if [ "${#EXISTING_PY[@]}" -eq 0 ]; then
     echo "No modified Python files to check with ruff."
     echo "===STEP:ruff:EXIT=SKIPPED==="
 else
-    ruff check --select E9,F63,F7,F82 "${EXISTING_PY[@]}" 2>&1
+    ruff check --select E9,F63,F7,F82 -- "${EXISTING_PY[@]}" 2>&1
     RUFF_RC=$?
     echo "===STEP:ruff:EXIT=${RUFF_RC}==="
     if [ "$RUFF_RC" -ne 0 ]; then
@@ -77,18 +78,17 @@ if [ "$#" -gt 0 ]; then
             TEST_TARGETS+=("$t")
         fi
     done
-elif [ -n "${RELATED_TESTS:-}" ]; then
-    read -r -a RAW_TESTS <<< "$RELATED_TESTS"
-    for t in "${RAW_TESTS[@]}"; do
-        if [ -e "$t" ]; then
+elif [ -s "$RELATED_TESTS_FILE" ]; then
+    while IFS= read -r t || [ -n "$t" ]; do
+        if [ -n "$t" ] && [ -e "$t" ]; then
             TEST_TARGETS+=("$t")
         fi
-    done
+    done < "$RELATED_TESTS_FILE"
 fi
 
 echo "===STEP:pytest:START==="
 if [ "${#TEST_TARGETS[@]}" -gt 0 ]; then
-    python -m pytest -q --maxfail=3 "${TEST_TARGETS[@]}" 2>&1
+    python -m pytest -q --maxfail=3 -- "${TEST_TARGETS[@]}" 2>&1
 else
     python -m pytest -q --maxfail=3 2>&1
 fi

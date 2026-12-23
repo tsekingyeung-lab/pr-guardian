@@ -60,9 +60,9 @@ function mapNodeToStage(node: string): StageId | null {
     return "review";
   }
   if (n.includes("select")) return "hitl_select";
+  if (n.includes("approve")) return "hitl_approve";
   if (n.includes("sandbox") || n.includes("verify")) return "sandbox_verify";
   if (n.includes("patch")) return "patcher";
-  if (n.includes("approve")) return "hitl_approve";
   if (n.includes("complete") || n.includes("final")) return "complete";
   return null;
 }

@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -19,13 +20,20 @@ from app.workflow.checkpointer import (
 from app.workflow.routes import router as workflow_router
 from app.workflow.state import OpenAIJsonClient
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     llm_client = OpenAIJsonClient()
     app.state.llm_client = llm_client
     app.state.active_threads = set()
-    app.state.workspace_manager = WorkspaceManager()
+    workspace_manager = WorkspaceManager()
+    try:
+        workspace_manager.cleanup_stale()
+    except Exception:
+        logger.exception("Failed to clean up stale workspaces on startup")
+    app.state.workspace_manager = workspace_manager
     database_url = os.getenv("DATABASE_URL")
     try:
         if database_url:

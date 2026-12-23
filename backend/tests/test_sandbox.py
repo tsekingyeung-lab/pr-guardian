@@ -53,6 +53,13 @@ def _make_subprocess_stub(responses: list[_FakeProcess | Exception]):
     return calls, _fake_exec
 
 
+def _ready_checks() -> list[_FakeProcess]:
+    return [
+        _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
+        _FakeProcess(returncode=0, stdout=b"[]\n"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_docker_unavailable_returns_without_running(tmp_path: Path) -> None:
     calls, fake_exec = _make_subprocess_stub(
@@ -84,6 +91,29 @@ async def test_docker_missing_binary_returns_unavailable(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_missing_sandbox_image_returns_unavailable_without_running(
+    tmp_path: Path,
+) -> None:
+    calls, fake_exec = _make_subprocess_stub(
+        [
+            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
+            _FakeProcess(returncode=1, stderr=b"Error: No such image: pr-guardian-sandbox:py312"),
+        ]
+    )
+    runner = DockerSandboxRunner()
+
+    with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
+        result = await runner.verify_patch(tmp_path, "diff")
+
+    assert result.status == "sandbox_unavailable"
+    assert result.attempts == 0
+    assert "pr-guardian-sandbox:py312" in result.message
+    assert len(calls) == 2
+    assert calls[0][:3] == ("docker", "info", "--format")
+    assert calls[1] == ("docker", "image", "inspect", "pr-guardian-sandbox:py312")
+
+
+@pytest.mark.asyncio
 async def test_docker_run_uses_strict_isolation_flags_and_cleans_patch_dir(
     tmp_path: Path,
 ) -> None:
@@ -106,12 +136,17 @@ async def test_docker_run_uses_strict_isolation_flags_and_cleans_patch_dir(
         calls.append(cmd)
         if cmd[1] == "info":
             return _FakeProcess(returncode=0, stdout=b"27.0.0\n")
+        if cmd[1:3] == ("image", "inspect"):
+            return _FakeProcess(returncode=0, stdout=b"[]\n")
         if cmd[1] == "run":
             for i, tok in enumerate(cmd):
                 if tok == "-v" and cmd[i + 1].endswith(":/patch:ro"):
                     patch_dir = Path(cmd[i + 1].split(":/patch:ro")[0])
                     observed_patch_dir.append(patch_dir)
                     assert (patch_dir / "fix.patch").read_text(encoding="utf-8") == "patch-content\n"
+                    assert (patch_dir / "related_tests.txt").read_text(encoding="utf-8") == (
+                        "tests/my folder/test_a.py\ntests/test_b.py\n"
+                    )
             return _FakeProcess(returncode=0, stdout=stdout)
         raise AssertionError(f"Unexpected call: {cmd}")
 
@@ -125,13 +160,14 @@ async def test_docker_run_uses_strict_isolation_flags_and_cleans_patch_dir(
         result = await runner.verify_patch(
             repo_dir=tmp_path,
             unified_diff="patch-content\n",
-            related_tests=["tests/test_a.py"],
+            related_tests=["tests/my folder/test_a.py", "tests/test_b.py"],
             modified_files=["app/a.py"],
         )
 
     assert result.status == "passed"
-    assert len(calls) == 2
-    run_cmd = list(calls[1])
+    assert len(calls) == 3
+    assert calls[1] == ("docker", "image", "inspect", "custom-sandbox:py312")
+    run_cmd = list(calls[2])
 
     assert run_cmd[:3] == ["docker", "run", "--rm"]
     assert "--read-only" in run_cmd
@@ -143,7 +179,7 @@ async def test_docker_run_uses_strict_isolation_flags_and_cleans_patch_dir(
     assert run_cmd[run_cmd.index("--pids-limit") + 1] == "64"
     assert f"{tmp_path.resolve()}:/repo:ro" in run_cmd
     assert any(tok.endswith(":/patch:ro") for tok in run_cmd)
-    assert "RELATED_TESTS=tests/test_a.py" in run_cmd
+    assert not any(tok.startswith("RELATED_TESTS=") for tok in run_cmd)
     assert "MODIFIED_PY_FILES=app/a.py" in run_cmd
     assert run_cmd[run_cmd.index("--entrypoint") + 1] == "/usr/local/bin/verify.sh"
     assert run_cmd[-1] == "custom-sandbox:py312"
@@ -166,10 +202,7 @@ async def test_happy_pass_all_steps_zero(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=0, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=0, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -195,10 +228,7 @@ async def test_git_apply_failure(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=1, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=1, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -226,10 +256,7 @@ async def test_ruff_failure(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=1, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=1, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -256,10 +283,7 @@ async def test_pytest_exit_5_returns_passed_no_tests(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=5, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=5, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -284,10 +308,7 @@ async def test_missing_dependency_module_not_found(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=2, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=2, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):
@@ -304,7 +325,7 @@ async def test_container_timeout_kills_container(tmp_path: Path) -> None:
     run_proc = _FakeProcess(returncode=-9, timeout_on_communicate=True)
     calls, fake_exec = _make_subprocess_stub(
         [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
+            *_ready_checks(),
             run_proc,
             _FakeProcess(returncode=0, stdout=b""),
         ]
@@ -318,10 +339,62 @@ async def test_container_timeout_kills_container(tmp_path: Path) -> None:
     assert result.attempts == 1
     assert result.message == "Sandbox verification timed out."
     assert run_proc.killed is True
-    assert len(calls) == 3
-    assert calls[2][:3] == ("docker", "rm", "-f")
-    run_name = calls[1][calls[1].index("--name") + 1]
-    assert calls[2][3] == run_name
+    assert len(calls) == 4
+    assert calls[3][:3] == ("docker", "rm", "-f")
+    run_name = calls[2][calls[2].index("--name") + 1]
+    assert calls[3][3] == run_name
+
+
+@pytest.mark.asyncio
+async def test_container_cancelled_kills_and_removes_container(tmp_path: Path) -> None:
+    observed_patch_dir: list[Path] = []
+
+    class _CancellableProcess(_FakeProcess):
+        async def communicate(self) -> tuple[bytes, bytes]:
+            raise asyncio.CancelledError()
+
+    run_proc = _CancellableProcess(returncode=-9)
+    calls: list[tuple[str, ...]] = []
+
+    async def _fake_exec(*args, **kwargs):
+        cmd = tuple(str(a) for a in args)
+        calls.append(cmd)
+        if cmd[1] == "info":
+            return _FakeProcess(returncode=0, stdout=b"27.0.0\n")
+        if cmd[1:3] == ("image", "inspect"):
+            return _FakeProcess(returncode=0, stdout=b"[]\n")
+        if cmd[1] == "run":
+            for i, tok in enumerate(cmd):
+                if tok == "-v" and cmd[i + 1].endswith(":/patch:ro"):
+                    observed_patch_dir.append(Path(cmd[i + 1].split(":/patch:ro")[0]))
+            return run_proc
+        if cmd[1:3] == ("rm", "-f"):
+            return _FakeProcess(returncode=0, stdout=b"")
+        raise AssertionError(f"Unexpected call: {cmd}")
+
+    runner = DockerSandboxRunner()
+    with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=_fake_exec):
+        with pytest.raises(asyncio.CancelledError):
+            await runner.verify_patch(tmp_path, "diff")
+
+    assert run_proc.killed is True
+    assert len(calls) == 4
+    assert calls[3][:3] == ("docker", "rm", "-f")
+    run_name = calls[2][calls[2].index("--name") + 1]
+    assert calls[3][3] == run_name
+    assert len(observed_patch_dir) == 1
+    assert not observed_patch_dir[0].exists()
+
+
+def test_verify_sh_guards_option_injection_and_reads_related_tests_file() -> None:
+    verify_sh = Path(__file__).resolve().parents[2] / "sandbox" / "verify.sh"
+    raw = verify_sh.read_bytes()
+    assert b"\r" not in raw, "sandbox/verify.sh must use LF line endings"
+    text = raw.decode("utf-8")
+    assert 'ruff check --select E9,F63,F7,F82 -- "${EXISTING_PY[@]}"' in text
+    assert 'python -m pytest -q --maxfail=3 -- "${TEST_TARGETS[@]}"' in text
+    assert "/patch/related_tests.txt" in text
+    assert 'read -r -a RAW_TESTS' not in text
 
 
 @pytest.mark.asyncio
@@ -340,10 +413,7 @@ async def test_logs_truncated_to_tail_limit(tmp_path: Path) -> None:
     ).encode("utf-8")
 
     _, fake_exec = _make_subprocess_stub(
-        [
-            _FakeProcess(returncode=0, stdout=b"27.0.0\n"),
-            _FakeProcess(returncode=1, stdout=stdout),
-        ]
+        [*_ready_checks(), _FakeProcess(returncode=1, stdout=stdout)]
     )
     runner = DockerSandboxRunner()
     with patch("app.sandbox.runner.asyncio.create_subprocess_exec", side_effect=fake_exec):

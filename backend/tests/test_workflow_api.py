@@ -410,3 +410,77 @@ async def test_workflow_api_emits_phase3_events_and_cleans_workspace_only_on_com
             assert fake_wm.cleaned == [thread_id]
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_workflow_api_cleans_workspace_on_start_error_after_clone():
+    class FakeWorkspaceManager:
+        def __init__(self):
+            self.cleaned: list[str] = []
+
+        def cleanup(self, thread_id: str) -> None:
+            self.cleaned.append(thread_id)
+
+    saver = create_memory_checkpointer()
+    fake_wm = FakeWorkspaceManager()
+    base = _make_fake_handlers([])
+
+    async def extract_context(thread_id: str, pr: PRData):
+        return f"/tmp/{thread_id}", ASTContext(total_chars=10)
+
+    async def failing_triage(pr: PRData, llm):
+        raise RuntimeError("boom in triage")
+
+    handlers = AgentHandlers(
+        triage=failing_triage,
+        review=base.review,
+        deduplicate=base.deduplicate,
+        patch=base.patch,
+        extract_context=extract_context,
+    )
+
+    async def fake_fetcher(url: str) -> PRData:
+        return PRData(
+            owner="o",
+            repo="r",
+            number=13,
+            title="Fail after clone",
+            diff="@@ -1 +1 @@\n+x = 1",
+        )
+
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: saver
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_workflow_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_workflow_handlers] = lambda: handlers
+    app.dependency_overrides[get_workspace_manager] = lambda: fake_wm
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_start = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": "https://github.com/o/r/pull/13"},
+            )
+            events = _parse_sse(r_start.text)
+            thread_id = events[0][1]["thread_id"]
+            assert events[-1][0] == "error"
+            assert "boom in triage" not in events[-1][1]["message"]
+            assert fake_wm.cleaned == [thread_id]
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_app_lifespan_calls_cleanup_stale_on_startup(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import app.main as main_mod
+
+    fake_wm = MagicMock()
+    monkeypatch.setattr(main_mod, "WorkspaceManager", lambda: fake_wm)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    async with main_mod.lifespan(app):
+        assert app.state.workspace_manager is fake_wm
+        fake_wm.cleanup_stale.assert_called_once_with()

@@ -72,6 +72,17 @@ def get_workspace_manager(request: Request) -> WorkspaceManager:
     return wm
 
 
+def _safe_cleanup_workspace(
+    workspace_manager: WorkspaceManager | None, thread_id: str
+) -> None:
+    if workspace_manager is None:
+        return
+    try:
+        workspace_manager.cleanup(thread_id)
+    except Exception:
+        logger.exception("Failed to clean up workspace for thread %s", thread_id)
+
+
 def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -158,11 +169,7 @@ async def _stream_graph_execution(
             },
         )
     else:
-        if workspace_manager is not None:
-            try:
-                workspace_manager.cleanup(thread_id)
-            except Exception:
-                logger.exception("Failed to clean up workspace for thread %s", thread_id)
+        _safe_cleanup_workspace(workspace_manager, thread_id)
         values = dict(snapshot.values) if snapshot.values else {}
         yield _format_sse(
             "complete",
@@ -222,8 +229,10 @@ async def start_workflow(
             ):
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
+            _safe_cleanup_workspace(workspace_manager, thread_id)
             yield _format_sse("error", {"message": str(exc)})
         except Exception:
+            _safe_cleanup_workspace(workspace_manager, thread_id)
             logger.exception("Workflow %s failed", thread_id)
             yield _format_sse("error", {"message": "Workflow failed due to an internal error."})
 

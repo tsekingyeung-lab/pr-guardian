@@ -198,13 +198,11 @@ class DockerSandboxRunner:
         self.pids_limit = pids_limit
         self.docker_check_timeout_sec = docker_check_timeout_sec
 
-    async def _is_docker_available(self) -> bool:
+    async def _run_docker_check(self, *args: str) -> bool:
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker",
-                "info",
-                "--format",
-                "{{.ServerVersion}}",
+                *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -225,6 +223,14 @@ class DockerSandboxRunner:
 
         return proc.returncode == 0
 
+    async def _is_docker_available(self) -> bool:
+        return await self._run_docker_check(
+            "info", "--format", "{{.ServerVersion}}"
+        )
+
+    async def _is_image_available(self) -> bool:
+        return await self._run_docker_check("image", "inspect", self.image)
+
     async def _force_remove_container(self, container_name: str) -> None:
         try:
             rm_proc = await asyncio.create_subprocess_exec(
@@ -244,7 +250,6 @@ class DockerSandboxRunner:
         container_name: str,
         repo_dir: Path,
         patch_dir: Path,
-        related_tests: list[str] | None,
         modified_files: list[str] | None,
     ) -> list[str]:
         return [
@@ -271,10 +276,8 @@ class DockerSandboxRunner:
             "-v",
             f"{patch_dir.resolve()}:/patch:ro",
             "-e",
-            f"RELATED_TESTS={' '.join(related_tests or [])}",
-            "-e",
             f"MODIFIED_PY_FILES={' '.join(modified_files or [])}",
-            # Use --entrypoint so verify.sh runs with $# == 0 and honors RELATED_TESTS.
+            # Use --entrypoint so verify.sh runs with $# == 0 and honors /patch/related_tests.txt.
             "--entrypoint",
             "/usr/local/bin/verify.sh",
             self.image,
@@ -294,6 +297,16 @@ class DockerSandboxRunner:
                 message="Docker daemon is not running; patch was not verified in a sandbox.",
             )
 
+        if not await self._is_image_available():
+            return SandboxResult(
+                status="sandbox_unavailable",
+                attempts=0,
+                message=(
+                    f"Sandbox Docker image '{self.image}' is not available locally; "
+                    "patch was not verified in a sandbox."
+                ),
+            )
+
         patch_dir = Path(tempfile.mkdtemp(prefix="pr-guardian-patch-"))
         container_name = f"pr-guardian-sbx-{uuid.uuid4().hex[:12]}"
         try:
@@ -301,11 +314,17 @@ class DockerSandboxRunner:
             with patch_file.open("w", encoding="utf-8", newline="\n") as fh:
                 fh.write(unified_diff)
 
+            if related_tests:
+                tests_file = patch_dir / "related_tests.txt"
+                with tests_file.open("w", encoding="utf-8", newline="\n") as fh:
+                    for test_path in related_tests:
+                        if test_path and "\n" not in test_path and "\r" not in test_path:
+                            fh.write(f"{test_path}\n")
+
             cmd = self._build_docker_run_cmd(
                 container_name=container_name,
                 repo_dir=Path(repo_dir),
                 patch_dir=patch_dir,
-                related_tests=related_tests,
                 modified_files=modified_files,
             )
 
@@ -339,6 +358,14 @@ class DockerSandboxRunner:
                     logs="",
                     message="Sandbox verification timed out.",
                 )
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except OSError:
+                    pass
+                await self._force_remove_container(container_name)
+                raise
 
             stdout_text = (stdout_bytes or b"").decode("utf-8", errors="replace")
             stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace")

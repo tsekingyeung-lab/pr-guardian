@@ -109,15 +109,25 @@ def _make_mock_proc(returncode: int = 0, stdout: bytes = b"", stderr: bytes = b"
 async def test_ensure_repo_runs_shallow_clone_and_checkout_head_sha(tmp_path: Path):
     mgr = WorkspaceManager(base_dir=tmp_path)
     recorded_cmds: list[tuple[str, ...]] = []
+    recorded_envs: list[dict[str, str] | None] = []
 
     async def fake_exec(*args, **kwargs):
         recorded_cmds.append(args)
+        recorded_envs.append(kwargs.get("env"))
         # Simulate git clone creating .git directory
         if args[0] == "git" and "clone" in args:
             target = Path(args[-1])
             (target / ".git").mkdir(parents=True, exist_ok=True)
         return _make_mock_proc(returncode=0)
 
+    hardening = (
+        "-c",
+        "credential.helper=",
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+    )
     head_sha = "0123456789abcdef"
     with patch("app.context.workspace.asyncio.create_subprocess_exec", side_effect=fake_exec):
         result = await mgr.ensure_repo(
@@ -132,6 +142,7 @@ async def test_ensure_repo_runs_shallow_clone_and_checkout_head_sha(tmp_path: Pa
     assert len(recorded_cmds) == 3
     assert recorded_cmds[0] == (
         "git",
+        *hardening,
         "clone",
         "--depth",
         "1",
@@ -142,6 +153,7 @@ async def test_ensure_repo_runs_shallow_clone_and_checkout_head_sha(tmp_path: Pa
     )
     assert recorded_cmds[1] == (
         "git",
+        *hardening,
         "-C",
         target_dir,
         "fetch",
@@ -152,12 +164,16 @@ async def test_ensure_repo_runs_shallow_clone_and_checkout_head_sha(tmp_path: Pa
     )
     assert recorded_cmds[2] == (
         "git",
+        *hardening,
         "-C",
         target_dir,
         "checkout",
         "--detach",
         "FETCH_HEAD",
     )
+    for env in recorded_envs:
+        assert env is not None
+        assert env.get("GIT_TERMINAL_PROMPT") == "0"
 
 
 @pytest.mark.asyncio
