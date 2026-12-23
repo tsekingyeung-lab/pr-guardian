@@ -5,6 +5,8 @@ from typing import Literal
 from pydantic import BaseModel, ValidationError
 
 from app.github_client import PRData
+from app.observability.models import LLMUsage
+from app.observability.routing import select_reviewer_tier
 from app.workflow.state import (
     ASTContext,
     Finding,
@@ -12,9 +14,15 @@ from app.workflow.state import (
     PatchProposal,
     TriagePlan,
     extract_json_payload,
+    invoke_llm_json,
 )
 
 ReviewerRole = Literal["correctness", "security"]
+
+TRIAGE_PROMPT_VERSION = "triage-v1"
+REVIEWER_CORRECTNESS_PROMPT_VERSION = "reviewer-correctness-v1"
+REVIEWER_SECURITY_PROMPT_VERSION = "reviewer-security-v1"
+PATCHER_PROMPT_VERSION = "patcher-v1"
 
 _SEVERITY_RANK: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
 
@@ -105,25 +113,38 @@ def _format_ast_context(ast_context: ASTContext | None) -> str:
     return "\n\n".join(parts)
 
 
+async def run_triage_agent_with_usage(
+    pr: PRData,
+    llm: LLMJsonClient,
+    ast_context: ASTContext | None = None,
+) -> tuple[TriagePlan, LLMUsage, str, str]:
+    """Analyze a PR diff with the fast LLM tier and return plan + usage metadata."""
+    sections = [_format_pr_context(pr)]
+    ast_text = _format_ast_context(ast_context)
+    if ast_text:
+        sections.append(ast_text)
+    user_prompt = "\n\n".join(sections)
+    completion = await invoke_llm_json(llm, _TRIAGE_SYSTEM_PROMPT, user_prompt, tier="fast")
+    try:
+        data = json.loads(extract_json_payload(completion.content))
+        if not isinstance(data, dict):
+            raise ValueError("Expected a JSON object.")
+        plan = TriagePlan.model_validate(data)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        raise ValueError(f"Triage agent returned invalid JSON: {exc}") from exc
+    return plan, completion.usage, TRIAGE_PROMPT_VERSION, "triage_always_fast"
+
+
 async def run_triage_agent(
     pr: PRData,
     llm: LLMJsonClient,
     ast_context: ASTContext | None = None,
 ) -> TriagePlan:
     """Analyze a PR diff with the fast LLM tier and produce a TriagePlan."""
-    sections = [_format_pr_context(pr)]
-    ast_text = _format_ast_context(ast_context)
-    if ast_text:
-        sections.append(ast_text)
-    user_prompt = "\n\n".join(sections)
-    raw = await llm.complete_json(_TRIAGE_SYSTEM_PROMPT, user_prompt, tier="fast")
-    try:
-        data = json.loads(extract_json_payload(raw))
-        if not isinstance(data, dict):
-            raise ValueError("Expected a JSON object.")
-        return TriagePlan.model_validate(data)
-    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
-        raise ValueError(f"Triage agent returned invalid JSON: {exc}") from exc
+    plan, _usage, _pv, _reason = await run_triage_agent_with_usage(
+        pr, llm, ast_context=ast_context
+    )
+    return plan
 
 
 def _extract_diff_files(diff: str) -> set[str]:
@@ -150,15 +171,21 @@ def _evidence_matches_diff(evidence: str, diff_lines_norm: set[str], raw_diff: s
     return False
 
 
-async def run_reviewer_agent(
+async def run_reviewer_agent_with_usage(
     pr: PRData,
     triage: TriagePlan,
     role: ReviewerRole,
     llm: LLMJsonClient,
     ast_context: ASTContext | None = None,
-) -> list[Finding]:
-    """Run a specialist reviewer agent and enforce the mandatory Evidence Gate."""
+) -> tuple[list[Finding], LLMUsage, str, str]:
+    """Run a specialist reviewer with tier routing, Evidence Gate, and usage metadata."""
     system_prompt = _REVIEWER_SYSTEM_PROMPTS[role]
+    prompt_version = (
+        REVIEWER_CORRECTNESS_PROMPT_VERSION
+        if role == "correctness"
+        else REVIEWER_SECURITY_PROMPT_VERSION
+    )
+    tier, routing_reason = select_reviewer_tier(pr, role)
     sections = [
         f"Triage Plan:\n{triage.model_dump_json(indent=2)}",
         _format_pr_context(pr),
@@ -167,9 +194,9 @@ async def run_reviewer_agent(
     if ast_text:
         sections.append(ast_text)
     user_prompt = "\n\n".join(sections)
-    raw = await llm.complete_json(system_prompt, user_prompt, tier="strong")
+    completion = await invoke_llm_json(llm, system_prompt, user_prompt, tier=tier)
     try:
-        parsed = json.loads(extract_json_payload(raw))
+        parsed = json.loads(extract_json_payload(completion.content))
         if isinstance(parsed, dict):
             candidates_raw = parsed.get("findings")
             if not isinstance(candidates_raw, list):
@@ -214,7 +241,21 @@ async def run_reviewer_agent(
                 suggestion=cand.suggestion,
             )
         )
-    return grounded
+    return grounded, completion.usage, prompt_version, routing_reason
+
+
+async def run_reviewer_agent(
+    pr: PRData,
+    triage: TriagePlan,
+    role: ReviewerRole,
+    llm: LLMJsonClient,
+    ast_context: ASTContext | None = None,
+) -> list[Finding]:
+    """Run a specialist reviewer agent and enforce the mandatory Evidence Gate."""
+    findings, _usage, _pv, _reason = await run_reviewer_agent_with_usage(
+        pr, triage, role, llm, ast_context=ast_context
+    )
+    return findings
 
 
 def deduplicate_findings(findings: list[Finding]) -> list[Finding]:
@@ -228,7 +269,7 @@ def deduplicate_findings(findings: list[Finding]) -> list[Finding]:
     return sorted(best.values(), key=lambda f: (-_SEVERITY_RANK[f.severity], f.id))
 
 
-async def run_patcher_agent(
+async def run_patcher_agent_with_usage(
     pr: PRData,
     selected_findings: list[Finding],
     llm: LLMJsonClient,
@@ -237,8 +278,8 @@ async def run_patcher_agent(
     revision: int = 1,
     ast_context: ASTContext | None = None,
     sandbox_error_log: str | None = None,
-) -> PatchProposal:
-    """Generate or revise a unified diff patch addressing selected findings."""
+) -> tuple[PatchProposal, LLMUsage, str, str]:
+    """Generate or revise a unified diff patch and return proposal + usage metadata."""
     findings_json = json.dumps([f.model_dump() for f in selected_findings], indent=2)
     sections = [
         _format_pr_context(pr),
@@ -258,14 +299,39 @@ async def run_patcher_agent(
         )
     user_prompt = "\n\n".join(sections)
 
-    raw = await llm.complete_json(_PATCHER_SYSTEM_PROMPT, user_prompt, tier="strong")
+    completion = await invoke_llm_json(llm, _PATCHER_SYSTEM_PROMPT, user_prompt, tier="strong")
     try:
-        data = json.loads(extract_json_payload(raw))
+        data = json.loads(extract_json_payload(completion.content))
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object.")
         if data.get("addressed_finding_ids") is None or data.get("addressed_finding_ids") == []:
             data["addressed_finding_ids"] = [f.id for f in selected_findings]
         data["revision"] = revision
-        return PatchProposal.model_validate(data)
+        proposal = PatchProposal.model_validate(data)
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
         raise ValueError(f"Patcher agent returned invalid JSON: {exc}") from exc
+    return proposal, completion.usage, PATCHER_PROMPT_VERSION, "patcher_always_strong"
+
+
+async def run_patcher_agent(
+    pr: PRData,
+    selected_findings: list[Finding],
+    llm: LLMJsonClient,
+    previous_patch: PatchProposal | None = None,
+    human_feedback: str | None = None,
+    revision: int = 1,
+    ast_context: ASTContext | None = None,
+    sandbox_error_log: str | None = None,
+) -> PatchProposal:
+    """Generate or revise a unified diff patch addressing selected findings."""
+    proposal, _usage, _pv, _reason = await run_patcher_agent_with_usage(
+        pr,
+        selected_findings,
+        llm,
+        previous_patch=previous_patch,
+        human_feedback=human_feedback,
+        revision=revision,
+        ast_context=ast_context,
+        sandbox_error_log=sandbox_error_log,
+    )
+    return proposal

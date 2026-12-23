@@ -2,27 +2,38 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import AstContextCard from "@/components/AstContextCard";
+import EvalDashboardTab from "@/components/EvalDashboardTab";
 import FindingsSelector from "@/components/FindingsSelector";
 import PatchReviewPanel, {
   SandboxStatusBadge,
   SandboxVerificationReport,
   UnifiedDiffView,
 } from "@/components/PatchReviewPanel";
+import TraceHistoryTab from "@/components/TraceHistoryTab";
+import TraceTimeline from "@/components/TraceTimeline";
 import WorkflowStepper, { type StageId } from "@/components/WorkflowStepper";
 import {
+  fetchReplayCases,
+  resumeReplayStream,
   resumeWorkflowStream,
+  startReplayStream,
   startWorkflowStream,
   type ApprovePatchPayload,
   type ASTContext,
   type PatchProposal,
+  type ReplayCase,
   type ResumePayload,
   type SandboxResult,
   type SelectFindingsPayload,
+  type TraceSpan,
   type TriagePlan,
   type WorkflowCompleteData,
   type WorkflowFinding,
   type WorkflowSSEEvent,
 } from "@/lib/workflowApi";
+
+type AppTab = "workflow" | "traces" | "evals";
+type WorkflowMode = "replay" | "live";
 
 const SAMPLE_PR_URL = "https://github.com/psf/requests/pull/6667";
 
@@ -171,6 +182,14 @@ function parseApprovePayload(
 }
 
 export default function HomePage() {
+  const [activeTab, setActiveTab] = useState<AppTab>("workflow");
+  const [workflowMode, setWorkflowMode] = useState<WorkflowMode>("replay");
+
+  const [replayCases, setReplayCases] = useState<ReplayCase[]>([]);
+  const [replayLoading, setReplayLoading] = useState(false);
+  const [replayError, setReplayError] = useState("");
+  const [activeReplayId, setActiveReplayId] = useState<string | null>(null);
+
   const [prUrl, setPrUrl] = useState("");
   const [threadId, setThreadId] = useState<string | null>(null);
   const [status, setStatus] = useState<string>("");
@@ -179,6 +198,7 @@ export default function HomePage() {
   const [loading, setLoading] = useState(false);
 
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
+  const [traceSpans, setTraceSpans] = useState<TraceSpan[]>([]);
   const [interrupt, setInterrupt] = useState<InterruptState | null>(null);
   const [completeData, setCompleteData] =
     useState<WorkflowCompleteData | null>(null);
@@ -191,12 +211,44 @@ export default function HomePage() {
   const abortRef = useRef<AbortController | null>(null);
   const logCounterRef = useRef(0);
   const lastStageRef = useRef<StageId | null>(null);
+  const runModeRef = useRef<WorkflowMode>("replay");
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setReplayLoading(true);
+    setReplayError("");
+    fetchReplayCases(controller.signal)
+      .then((cases) => setReplayCases(cases))
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setReplayError(
+          err instanceof Error ? err.message : "Failed to load replay cases"
+        );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setReplayLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  function reloadReplayCases() {
+    setReplayLoading(true);
+    setReplayError("");
+    fetchReplayCases()
+      .then((cases) => setReplayCases(cases))
+      .catch((err) => {
+        setReplayError(
+          err instanceof Error ? err.message : "Failed to load replay cases"
+        );
+      })
+      .finally(() => setReplayLoading(false));
+  }
 
   function markCompleted(stages: StageId[]) {
     setCompletedStages((prev) => {
@@ -212,6 +264,7 @@ export default function HomePage() {
     setTruncated(false);
     setError("");
     setActivityLog([]);
+    setTraceSpans([]);
     setInterrupt(null);
     setCompleteData(null);
     setCompletedStages([]);
@@ -276,6 +329,18 @@ export default function HomePage() {
               setPausedStage(null);
             }
           }
+        } else if (ev.event === "trace_span") {
+          setTraceSpans((prev) => {
+            const idx = prev.findIndex(
+              (s) => s.span_id === ev.data.span_id
+            );
+            if (idx >= 0) {
+              const next = prev.slice();
+              next[idx] = ev.data;
+              return next;
+            }
+            return [...prev, ev.data];
+          });
         } else if (ev.event === "interrupt") {
           terminalReceived = true;
           setThreadId(ev.data.thread_id);
@@ -397,8 +462,18 @@ export default function HomePage() {
   async function handleStart(e: FormEvent) {
     e.preventDefault();
     if (loading) return;
+    runModeRef.current = "live";
+    setActiveReplayId(null);
     resetRunState();
     await consumeStream((signal) => startWorkflowStream(prUrl, signal));
+  }
+
+  async function handleStartReplay(caseId: string) {
+    if (loading) return;
+    runModeRef.current = "replay";
+    setActiveReplayId(caseId);
+    resetRunState();
+    await consumeStream((signal) => startReplayStream(caseId, signal));
   }
 
   async function handleResume(payload: ResumePayload) {
@@ -437,8 +512,12 @@ export default function HomePage() {
     setPausedStage(null);
     setInterrupt(null);
     setStatus("Resuming workflow...");
+    const streamFn =
+      runModeRef.current === "replay"
+        ? resumeReplayStream
+        : resumeWorkflowStream;
     await consumeStream(
-      (signal) => resumeWorkflowStream(threadId, payload, signal),
+      (signal) => streamFn(threadId, payload, signal),
       restoreOnFailure
     );
   }
@@ -458,16 +537,20 @@ export default function HomePage() {
       }
     : null;
 
+  const isRateLimited =
+    error.toLowerCase().includes("429") ||
+    error.toLowerCase().includes("rate limit");
+
   return (
-    <main className="mx-auto max-w-5xl space-y-6 px-6 py-10">
+    <main className="mx-auto max-w-6xl space-y-6 px-6 py-10">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-white">
             PR Guardian
           </h1>
           <p className="mt-1.5 text-sm text-slate-400">
-            Phase 3 — AST Context, Docker Sandbox Verification &amp;
-            Human-in-the-Loop Patch Workflow
+            Phase 4 — Observability, Smart Model Routing, Interactive Replay
+            &amp; Benchmark Evals
           </p>
         </div>
         {threadId && (
@@ -476,78 +559,230 @@ export default function HomePage() {
             <span className="text-slate-200" title={threadId}>
               {threadId}
             </span>
+            <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-sky-300">
+              {runModeRef.current}
+            </span>
           </div>
         )}
       </header>
 
-      <form onSubmit={handleStart} className="flex flex-col gap-3 sm:flex-row">
-        <input
-          type="url"
-          required
-          value={prUrl}
-          onChange={(e) => setPrUrl(e.target.value)}
-          placeholder="https://github.com/owner/repo/pull/123"
-          className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-        />
-        <div className="flex gap-2">
+      <nav
+        aria-label="Primary sections"
+        className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/70 p-1"
+      >
+        {(
+          [
+            { id: "workflow", label: "Workflow" },
+            { id: "traces", label: "Trace History" },
+            { id: "evals", label: "Eval Benchmark" },
+          ] as const
+        ).map((tab) => (
           <button
+            key={tab.id}
             type="button"
-            disabled={loading}
-            onClick={() => setPrUrl(SAMPLE_PR_URL)}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-          >
-            Try Sample PR
-          </button>
-          <button
-            type="submit"
-            disabled={loading}
-            className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-          >
-            {loading ? "Running..." : "Start Workflow"}
-          </button>
-        </div>
-      </form>
-
-      <WorkflowStepper
-        completedStages={completedStages}
-        activeStage={activeStage}
-        pausedStage={pausedStage}
-        failedStage={failedStage}
-      />
-
-      {status && (
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <span
-            className={`h-2 w-2 rounded-full ${
-              loading
-                ? "animate-pulse bg-indigo-400"
-                : pausedStage
-                ? "bg-amber-400"
-                : error
-                ? "bg-red-400"
-                : completeData
-                ? "bg-emerald-400"
-                : "bg-slate-600"
+            onClick={() => setActiveTab(tab.id)}
+            className={`rounded-md px-4 py-2 text-sm font-medium transition-colors ${
+              activeTab === tab.id
+                ? "bg-indigo-600 text-white"
+                : "text-slate-400 hover:bg-slate-800/70 hover:text-slate-200"
             }`}
-          />
-          <span>
-            Status: <span className="text-slate-200">{status}</span>
-          </span>
-        </div>
-      )}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </nav>
 
-      {truncated && (
-        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300">
-          Warning: PR diff exceeded the size limit and was truncated before
-          review.
+      <div className={activeTab === "workflow" ? "space-y-6" : "hidden"}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setWorkflowMode("replay")}
+              className={`rounded-md px-3.5 py-1.5 font-medium transition-colors ${
+                workflowMode === "replay"
+                  ? "bg-sky-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Interactive Replay (Zero-Cost Demo)
+            </button>
+            <button
+              type="button"
+              onClick={() => setWorkflowMode("live")}
+              className={`rounded-md px-3.5 py-1.5 font-medium transition-colors ${
+                workflowMode === "live"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Live GitHub PR
+            </button>
+          </div>
+          {workflowMode === "replay" && (
+            <button
+              type="button"
+              onClick={reloadReplayCases}
+              disabled={replayLoading}
+              className="rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              {replayLoading ? "Loading..." : "Reload Scenarios"}
+            </button>
+          )}
         </div>
-      )}
 
-      {error && (
-        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-4 text-sm text-red-300">
-          {error}
-        </div>
-      )}
+        {workflowMode === "replay" ? (
+          <section className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/70 p-4">
+            <div>
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-sky-300">
+                Zero-Cost Interactive Replay Scenarios
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Click any scenario to step through the real LangGraph workflow,
+                HITL breakpoints, sandbox report, and live trace spans — no API
+                key required.
+              </p>
+            </div>
+
+            {replayError && (
+              <div className="rounded-md border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
+                {replayError}
+              </div>
+            )}
+
+            {replayLoading && replayCases.length === 0 ? (
+              <p className="py-4 text-center text-xs text-slate-400">
+                Loading replay scenarios...
+              </p>
+            ) : replayCases.length === 0 && !replayError ? (
+              <p className="py-4 text-center text-xs text-slate-400">
+                No replay scenarios available.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+                {replayCases.map((rc, idx) => {
+                  const isActive =
+                    activeReplayId === rc.id && runModeRef.current === "replay";
+                  return (
+                    <button
+                      key={`${rc.id}-${idx}`}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleStartReplay(rc.id)}
+                      className={`flex flex-col items-start gap-2 rounded-lg border p-4 text-left transition-colors disabled:opacity-50 ${
+                        isActive
+                          ? "border-sky-500/60 bg-sky-950/25"
+                          : "border-slate-800 bg-slate-950/70 hover:border-sky-500/50 hover:bg-slate-900"
+                      }`}
+                    >
+                      <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                        <span className="rounded border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium uppercase text-sky-300">
+                          {rc.category}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {rc.repo}
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-semibold text-white">
+                        {rc.title}
+                      </h3>
+                      <p className="text-xs leading-relaxed text-slate-400">
+                        {rc.description}
+                      </p>
+                      <div className="mt-auto flex w-full items-center justify-between gap-2 pt-2 text-[11px]">
+                        <span className="truncate text-emerald-300/90">
+                          Expected: {rc.expected_outcome}
+                        </span>
+                        <span className="shrink-0 font-semibold text-sky-300">
+                          {loading && isActive ? "Running..." : "Run →"}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        ) : (
+          <form onSubmit={handleStart} className="flex flex-col gap-3 sm:flex-row">
+            <input
+              type="url"
+              required
+              value={prUrl}
+              onChange={(e) => setPrUrl(e.target.value)}
+              placeholder="https://github.com/owner/repo/pull/123"
+              className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => setPrUrl(SAMPLE_PR_URL)}
+                className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+              >
+                Try Sample PR
+              </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+              >
+                {loading ? "Running..." : "Start Workflow"}
+              </button>
+            </div>
+          </form>
+        )}
+
+        <WorkflowStepper
+          completedStages={completedStages}
+          activeStage={activeStage}
+          pausedStage={pausedStage}
+          failedStage={failedStage}
+        />
+
+        {status && (
+          <div className="flex items-center gap-2 text-xs text-slate-400">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                loading
+                  ? "animate-pulse bg-indigo-400"
+                  : pausedStage
+                  ? "bg-amber-400"
+                  : error
+                  ? "bg-red-400"
+                  : completeData
+                  ? "bg-emerald-400"
+                  : "bg-slate-600"
+              }`}
+            />
+            <span>
+              Status: <span className="text-slate-200">{status}</span>
+            </span>
+          </div>
+        )}
+
+        {truncated && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-300">
+            Warning: PR diff exceeded the size limit and was truncated before
+            review.
+          </div>
+        )}
+
+        {error && (
+          <div
+            className={`rounded-lg border p-4 text-sm ${
+              isRateLimited
+                ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                : "border-red-500/40 bg-red-500/10 text-red-300"
+            }`}
+          >
+            {isRateLimited && (
+              <div className="mb-1 text-xs font-semibold uppercase tracking-wide text-amber-300">
+                Rate Limit Reached
+              </div>
+            )}
+            {error}
+          </div>
+        )}
 
       {interrupt?.breakpoint === "select_findings" &&
         interrupt.selectPayload && (
@@ -668,6 +903,17 @@ export default function HomePage() {
         </section>
       )}
 
+      {traceSpans.length > 0 && (
+        <TraceTimeline
+          spans={traceSpans}
+          title={
+            runModeRef.current === "replay"
+              ? "Live Replay Trace"
+              : "Live Execution Trace"
+          }
+        />
+      )}
+
       {activityLog.length > 0 && (
         <section className="rounded-lg border border-slate-800 bg-slate-900/70 p-4">
           <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -693,6 +939,10 @@ export default function HomePage() {
           </ul>
         </section>
       )}
+      </div>
+
+      {activeTab === "traces" && <TraceHistoryTab />}
+      {activeTab === "evals" && <EvalDashboardTab />}
     </main>
   );
 }

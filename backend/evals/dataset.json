@@ -1,0 +1,367 @@
+[
+  {
+    "id": "bug-01",
+    "title": "Add user lookup endpoint by email",
+    "category": "sql_injection",
+    "is_clean": false,
+    "description": "String-interpolated SQL query allows injection through the email parameter.",
+    "diff": "diff --git a/app/db/users.py b/app/db/users.py\n--- a/app/db/users.py\n+++ b/app/db/users.py\n@@ -10,2 +10,6 @@\n def get_user_by_id(conn, user_id: int):\n     return conn.execute(\"SELECT id, email FROM users WHERE id = %s\", (user_id,)).fetchone()\n+\n+def get_user_by_email(conn, email: str):\n+    query = f\"SELECT id, email FROM users WHERE email = '{email}'\"\n+    return conn.execute(query).fetchone()\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/db/users.py",
+        "line_range": [12, 15],
+        "keywords": ["sql", "injection", "parameter", "f-string", "interpolate"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-02",
+    "title": "Add log archive export helper",
+    "category": "command_injection",
+    "is_clean": false,
+    "description": "Calls subprocess.run with shell=True and untrusted directory name.",
+    "diff": "diff --git a/app/ops/logs.py b/app/ops/logs.py\n--- a/app/ops/logs.py\n+++ b/app/ops/logs.py\n@@ -1,4 +1,8 @@\n import subprocess\n \n def list_archives(base_dir: str) -> str:\n     return subprocess.check_output([\"ls\", base_dir], text=True)\n+\n+def export_logs(service_name: str, dest: str) -> None:\n+    cmd = f\"tar -czf {dest} /var/log/{service_name}\"\n+    subprocess.run(cmd, shell=True, check=True)\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/ops/logs.py",
+        "line_range": [6, 8],
+        "keywords": ["command", "injection", "shell=True", "subprocess", "argument list"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-03",
+    "title": "Serve user-uploaded report files",
+    "category": "path_traversal",
+    "is_clean": false,
+    "description": "Joins user-supplied filename directly without verifying it stays within base directory.",
+    "diff": "diff --git a/app/api/reports.py b/app/api/reports.py\n--- a/app/api/reports.py\n+++ b/app/api/reports.py\n@@ -5,4 +5,8 @@\n REPORTS_DIR = Path(\"/srv/reports\")\n \n def read_report_by_id(report_id: int) -> bytes:\n     return (REPORTS_DIR / f\"{report_id}.pdf\").read_bytes()\n+\n+def read_report_by_name(filename: str) -> bytes:\n+    target = REPORTS_DIR / filename\n+    return target.read_bytes()\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/api/reports.py",
+        "line_range": [10, 12],
+        "keywords": ["path", "traversal", "resolve", "relative_to", "directory"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-04",
+    "title": "Support custom discount formula expressions",
+    "category": "code_injection",
+    "is_clean": false,
+    "description": "Evaluates caller-supplied expression string using Python eval().",
+    "diff": "diff --git a/app/pricing/rules.py b/app/pricing/rules.py\n--- a/app/pricing/rules.py\n+++ b/app/pricing/rules.py\n@@ -2,2 +2,5 @@\n def apply_flat_discount(amount: float, off: float) -> float:\n     return max(0.0, amount - off)\n+\n+def apply_custom_formula(amount: float, formula: str) -> float:\n+    return float(eval(formula, {\"__builtins__\": {}}, {\"amount\": amount}))\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/pricing/rules.py",
+        "line_range": [5, 6],
+        "keywords": ["eval", "code injection", "arbitrary", "ast.literal_eval", "unsafe"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-05",
+    "title": "Add webhook preview fetcher",
+    "category": "ssrf",
+    "is_clean": false,
+    "description": "Fetches an arbitrary user-supplied URL without scheme or internal-IP validation.",
+    "diff": "diff --git a/app/integrations/webhooks.py b/app/integrations/webhooks.py\n--- a/app/integrations/webhooks.py\n+++ b/app/integrations/webhooks.py\n@@ -1,3 +1,7 @@\n import httpx\n \n ALLOWED_HOSTS = {\"hooks.example.com\"}\n+\n+def preview_webhook(callback_url: str) -> str:\n+    resp = httpx.get(callback_url, timeout=5.0)\n+    return resp.text[:500]\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/integrations/webhooks.py",
+        "line_range": [5, 7],
+        "keywords": ["ssrf", "allowlist", "internal", "url", "host"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-06",
+    "title": "Configure Stripe billing client defaults",
+    "category": "hardcoded_secret",
+    "is_clean": false,
+    "description": "Commits a hardcoded API secret literal as a default fallback value.",
+    "diff": "diff --git a/app/billing/config.py b/app/billing/config.py\n--- a/app/billing/config.py\n+++ b/app/billing/config.py\n@@ -1,2 +1,3 @@\n import os\n \n+BILLING_API_KEY = os.getenv(\"BILLING_API_KEY\", \"sk_live_demo_9f8a7b6c5d4e3f2a1b0c\")\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/billing/config.py",
+        "line_range": [3, 3],
+        "keywords": ["hardcoded", "secret", "api key", "credential", "environment"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-07",
+    "title": "Add password digest helper for user signup",
+    "category": "weak_password_hash",
+    "is_clean": false,
+    "description": "Hashes user passwords with unsalted MD5 instead of a password KDF.",
+    "diff": "diff --git a/app/auth/passwords.py b/app/auth/passwords.py\n--- a/app/auth/passwords.py\n+++ b/app/auth/passwords.py\n@@ -1,2 +1,4 @@\n import hashlib\n \n+def hash_password(password: str) -> str:\n+    return hashlib.md5(password.encode(\"utf-8\")).hexdigest()\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/auth/passwords.py",
+        "line_range": [3, 4],
+        "keywords": ["md5", "hash", "password", "argon2", "bcrypt", "weak", "salt"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-08",
+    "title": "Parse tenant pipeline config YAML",
+    "category": "insecure_yaml",
+    "is_clean": false,
+    "description": "Uses yaml.load with UnsafeLoader instead of yaml.safe_load.",
+    "diff": "diff --git a/app/config/loader.py b/app/config/loader.py\n--- a/app/config/loader.py\n+++ b/app/config/loader.py\n@@ -1,2 +1,4 @@\n import yaml\n \n+def parse_tenant_config(raw_yaml: str) -> dict:\n+    return yaml.load(raw_yaml, Loader=yaml.UnsafeLoader)\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/config/loader.py",
+        "line_range": [3, 4],
+        "keywords": ["yaml", "safe_load", "UnsafeLoader", "deserialization", "arbitrary"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-09",
+    "title": "Restore cached session object from cookie",
+    "category": "insecure_deserialization",
+    "is_clean": false,
+    "description": "Deserializes untrusted session bytes with pickle.loads.",
+    "diff": "diff --git a/app/auth/session.py b/app/auth/session.py\n--- a/app/auth/session.py\n+++ b/app/auth/session.py\n@@ -0,0 +1,6 @@\n+import base64\n+import pickle\n+\n+def decode_session(cookie_value: str) -> dict:\n+    raw = base64.b64decode(cookie_value)\n+    return pickle.loads(raw)\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/auth/session.py",
+        "line_range": [4, 6],
+        "keywords": ["pickle", "deserialization", "untrusted", "json", "hmac"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-10",
+    "title": "Compute invoice customer display name",
+    "category": "none_dereference",
+    "is_clean": false,
+    "description": "Accesses attributes on customer object returned by dict.get without checking for None.",
+    "diff": "diff --git a/app/billing/invoices.py b/app/billing/invoices.py\n--- a/app/billing/invoices.py\n+++ b/app/billing/invoices.py\n@@ -8,2 +8,6 @@\n def format_invoice_total(cents: int) -> str:\n     return f\"${cents / 100:.2f}\"\n+\n+def customer_label(invoice: dict) -> str:\n+    customer = invoice.get(\"customer\")\n+    return f\"{customer.name} <{customer.email}>\"\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/billing/invoices.py",
+        "line_range": [11, 13],
+        "keywords": ["none", "null", "attributeerror", "optional", "missing"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-11",
+    "title": "Implement cursor-based pagination slice",
+    "category": "off_by_one",
+    "is_clean": false,
+    "description": "Loop iterates through range(start, start + count + 1), yielding an extra element or IndexError.",
+    "diff": "diff --git a/app/utils/pagination.py b/app/utils/pagination.py\n--- a/app/utils/pagination.py\n+++ b/app/utils/pagination.py\n@@ -4,2 +4,8 @@\n def page_count(total: int, size: int) -> int:\n     return (total + size - 1) // size\n+\n+def collect_window(items: list[str], start: int, count: int) -> list[str]:\n+    out = []\n+    for idx in range(start, start + count + 1):\n+        out.append(items[idx])\n+    return out\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/utils/pagination.py",
+        "line_range": [7, 11],
+        "keywords": ["off-by-one", "indexerror", "range", "bounds", "extra"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-12",
+    "title": "Add conversion rate metric calculation",
+    "category": "division_by_zero",
+    "is_clean": false,
+    "description": "Divides converted count by total visits without guarding against zero visits.",
+    "diff": "diff --git a/app/analytics/metrics.py b/app/analytics/metrics.py\n--- a/app/analytics/metrics.py\n+++ b/app/analytics/metrics.py\n@@ -0,0 +1,2 @@\n+def conversion_rate(converted: int, visits: int) -> float:\n+    return round((converted / visits) * 100.0, 2)\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/analytics/metrics.py",
+        "line_range": [1, 2],
+        "keywords": ["division", "zero", "zerodivisionerror", "visits"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-13",
+    "title": "Accumulate validation warnings helper",
+    "category": "mutable_default_arg",
+    "is_clean": false,
+    "description": "Uses a mutable list as a default function argument, leaking state across calls.",
+    "diff": "diff --git a/app/validation/warnings.py b/app/validation/warnings.py\n--- a/app/validation/warnings.py\n+++ b/app/validation/warnings.py\n@@ -0,0 +1,3 @@\n+def collect_warning(message: str, bucket: list[str] = []) -> list[str]:\n+    bucket.append(message)\n+    return bucket\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/validation/warnings.py",
+        "line_range": [1, 3],
+        "keywords": ["mutable", "default", "list", "shared", "none"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-14",
+    "title": "Read license header from package file",
+    "category": "resource_leak",
+    "is_clean": false,
+    "description": "Opens a file without a context manager or close() call.",
+    "diff": "diff --git a/app/io/files.py b/app/io/files.py\n--- a/app/io/files.py\n+++ b/app/io/files.py\n@@ -0,0 +1,3 @@\n+def read_first_line(path: str) -> str:\n+    handle = open(path, \"r\", encoding=\"utf-8\")\n+    return handle.readline().strip()\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/io/files.py",
+        "line_range": [1, 3],
+        "keywords": ["close", "context manager", "with open", "leak", "descriptor"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-15",
+    "title": "Call partner inventory API for stock check",
+    "category": "missing_timeout",
+    "is_clean": false,
+    "description": "Makes an outbound requests.get call without a timeout parameter.",
+    "diff": "diff --git a/app/integrations/inventory.py b/app/integrations/inventory.py\n--- a/app/integrations/inventory.py\n+++ b/app/integrations/inventory.py\n@@ -1,2 +1,5 @@\n import requests\n \n+def fetch_stock(sku: str) -> dict:\n+    resp = requests.get(f\"https://inventory.example.com/api/{sku}\")\n+    return resp.json()\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/integrations/inventory.py",
+        "line_range": [3, 5],
+        "keywords": ["timeout", "hang", "requests.get", "block"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-16",
+    "title": "Ignore transient errors during config reload",
+    "category": "bare_except",
+    "is_clean": false,
+    "description": "Uses bare except: pass which swallows KeyboardInterrupt, SystemExit, and real bugs.",
+    "diff": "diff --git a/app/config/reload.py b/app/config/reload.py\n--- a/app/config/reload.py\n+++ b/app/config/reload.py\n@@ -5,1 +5,5 @@\n def reload_if_changed(loader) -> None:\n+    try:\n+        loader.refresh()\n+    except:\n+        pass\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/config/reload.py",
+        "line_range": [6, 9],
+        "keywords": ["bare except", "swallow", "silent", "exception", "keyboardinterrupt"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-17",
+    "title": "Validate custom tag pattern with regex",
+    "category": "regex_redos",
+    "is_clean": false,
+    "description": "Nested quantifier regex is vulnerable to catastrophic backtracking.",
+    "diff": "diff --git a/app/validation/tags.py b/app/validation/tags.py\n--- a/app/validation/tags.py\n+++ b/app/validation/tags.py\n@@ -1,2 +1,6 @@\n import re\n \n+TAG_RE = re.compile(r\"^([a-zA-Z0-9]+)+$\")\n+\n+def is_valid_tag(value: str) -> bool:\n+    return bool(TAG_RE.match(value))\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/validation/tags.py",
+        "line_range": [3, 6],
+        "keywords": ["redos", "backtracking", "nested quantifier", "regex", "dos"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-18",
+    "title": "Redirect users back to requested page after login",
+    "category": "open_redirect",
+    "is_clean": false,
+    "description": "Redirects directly to unvalidated next query parameter.",
+    "diff": "diff --git a/app/api/auth.py b/app/api/auth.py\n--- a/app/api/auth.py\n+++ b/app/api/auth.py\n@@ -1,2 +1,4 @@\n from fastapi.responses import RedirectResponse\n \n+def login_complete(next_url: str = \"/\") -> RedirectResponse:\n+    return RedirectResponse(url=next_url, status_code=302)\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/api/auth.py",
+        "line_range": [3, 4],
+        "keywords": ["open redirect", "redirect", "validate", "relative", "allowlist"],
+        "severity": "medium"
+      }
+    ]
+  },
+  {
+    "id": "bug-19",
+    "title": "Expose admin invoice deletion endpoint",
+    "category": "missing_auth_check",
+    "is_clean": false,
+    "description": "Deletes an invoice record without verifying caller role or authorization.",
+    "diff": "diff --git a/app/api/admin.py b/app/api/admin.py\n--- a/app/api/admin.py\n+++ b/app/api/admin.py\n@@ -1,3 +1,7 @@\n from fastapi import APIRouter\n router = APIRouter(prefix=\"/admin\")\n \n+@router.delete(\"/invoices/{invoice_id}\")\n+async def delete_invoice(invoice_id: str, repo):\n+    await repo.delete(invoice_id)\n+    return {\"deleted\": invoice_id}\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/api/admin.py",
+        "line_range": [4, 7],
+        "keywords": ["auth", "authorization", "permission", "admin", "unauthenticated"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "bug-20",
+    "title": "Withdraw funds from account balance",
+    "category": "race_condition",
+    "is_clean": false,
+    "description": "Check-then-act balance update without lock or atomic database update allows double-spend.",
+    "diff": "diff --git a/app/billing/wallet.py b/app/billing/wallet.py\n--- a/app/billing/wallet.py\n+++ b/app/billing/wallet.py\n@@ -0,0 +1,6 @@\n+def withdraw(repo, account_id: str, amount: int) -> bool:\n+    balance = repo.get_balance(account_id)\n+    if balance < amount:\n+        return False\n+    repo.set_balance(account_id, balance - amount)\n+    return True\n",
+    "expected_bugs": [
+      {
+        "file_path": "app/billing/wallet.py",
+        "line_range": [1, 6],
+        "keywords": ["race", "atomic", "toctou", "lock", "concurrent", "transaction"],
+        "severity": "high"
+      }
+    ]
+  },
+  {
+    "id": "clean-01",
+    "title": "Refactor user search query with bound parameters",
+    "category": "parameterized_sql",
+    "is_clean": true,
+    "description": "Uses parameterized SQL placeholders with tuple arguments.",
+    "diff": "diff --git a/app/db/users.py b/app/db/users.py\n--- a/app/db/users.py\n+++ b/app/db/users.py\n@@ -15,2 +15,3 @@\n def find_active_users(conn, role: str) -> list[tuple]:\n-    return conn.execute(\"SELECT id, email FROM users WHERE active = true\").fetchall()\n+    query = \"SELECT id, email FROM users WHERE active = true AND role = %s\"\n+    return conn.execute(query, (role,)).fetchall()\n",
+    "expected_bugs": []
+  },
+  {
+    "id": "clean-02",
+    "title": "Validate export path stays within sandbox directory",
+    "category": "safe_pathlib",
+    "is_clean": true,
+    "description": "Resolves paths and checks is_relative_to before reading.",
+    "diff": "diff --git a/app/io/exports.py b/app/io/exports.py\n--- a/app/io/exports.py\n+++ b/app/io/exports.py\n@@ -1,3 +1,9 @@\n from pathlib import Path\n \n BASE_DIR = Path(\"/srv/exports\").resolve()\n+\n+def load_export(name: str) -> bytes:\n+    target = (BASE_DIR / name).resolve()\n+    if not target.is_relative_to(BASE_DIR):\n+        raise ValueError(\"Invalid export path\")\n+    return target.read_bytes()\n",
+    "expected_bugs": []
+  },
+  {
+    "id": "clean-03",
+    "title": "Add type annotations and dataclass for summary DTO",
+    "category": "type_hints_refactor",
+    "is_clean": true,
+    "description": "Pure typing refactor introducing an immutable dataclass.",
+    "diff": "diff --git a/app/models/summary.py b/app/models/summary.py\n--- a/app/models/summary.py\n+++ b/app/models/summary.py\n@@ -0,0 +1,8 @@\n+from dataclasses import dataclass\n+\n+@dataclass(frozen=True)\n+class ReviewSummary:\n+    total_findings: int\n+    high_count: int\n+    medium_count: int\n+    low_count: int\n",
+    "expected_bugs": []
+  },
+  {
+    "id": "clean-04",
+    "title": "Improve docstrings and structured logging in retry helper",
+    "category": "docstrings_and_logging",
+    "is_clean": true,
+    "description": "Adds Google-style docstring and standard logger.info call.",
+    "diff": "diff --git a/app/utils/retry.py b/app/utils/retry.py\n--- a/app/utils/retry.py\n+++ b/app/utils/retry.py\n@@ -1,3 +1,9 @@\n+import logging\n+\n+logger = logging.getLogger(__name__)\n+\n def backoff_seconds(attempt: int) -> float:\n+    \"\"\"Return bounded exponential backoff delay in seconds.\"\"\"\n     delay = min(30.0, float(2 ** max(attempt, 0)))\n+    logger.info(\"computed retry delay\", extra={\"attempt\": attempt, \"delay\": delay})\n     return delay\n",
+    "expected_bugs": []
+  },
+  {
+    "id": "clean-05",
+    "title": "Use context manager and explicit timeout for metadata fetch",
+    "category": "idiomatic_context_manager",
+    "is_clean": true,
+    "description": "Clean resource management with httpx.Client context manager and timeout.",
+    "diff": "diff --git a/app/integrations/meta.py b/app/integrations/meta.py\n--- a/app/integrations/meta.py\n+++ b/app/integrations/meta.py\n@@ -1,2 +1,7 @@\n import httpx\n \n+def fetch_service_version(url: str) -> str:\n+    with httpx.Client(timeout=5.0) as client:\n+        resp = client.get(url)\n+        resp.raise_for_status()\n+        return resp.json().get(\"version\", \"unknown\")\n",
+    "expected_bugs": []
+  }
+]

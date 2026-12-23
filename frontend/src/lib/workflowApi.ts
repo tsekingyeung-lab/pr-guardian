@@ -126,10 +126,102 @@ export interface WorkflowCompleteData {
   state: Record<string, unknown>;
 }
 
+export interface TraceSpan {
+  span_id: string;
+  thread_id: string;
+  node: string;
+  status: string;
+  model: string | null;
+  tier: "fast" | "strong" | null;
+  prompt_version: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  baseline_strong_cost_usd: number;
+  latency_ms: number;
+  sandbox_exit_code: number | null;
+  input_summary: string;
+  output_summary: string;
+  started_at: string;
+}
+
+export interface WorkflowTraceSummary {
+  thread_id: string;
+  pr_url: string;
+  mode: "live" | "replay";
+  status: string;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  baseline_strong_cost_usd: number;
+  cost_savings_pct: number;
+  total_latency_ms: number;
+  span_count: number;
+  created_at: string;
+  spans: TraceSpan[];
+}
+
+export interface ReplayCase {
+  id: string;
+  title: string;
+  pr_url: string;
+  repo: string;
+  category: string;
+  description: string;
+  expected_outcome: string;
+}
+
+export interface EvalMetrics {
+  finding_recall: number;
+  false_positive_rate: number;
+  evidence_grounding_rate: number;
+  patch_pass_rate: number;
+  avg_latency_ms: number;
+  avg_cost_usd: number;
+  baseline_strong_avg_cost_usd: number;
+  cost_savings_pct: number;
+}
+
+export interface EvalVariantSummary {
+  avg_cost_usd: number;
+  avg_latency_ms: number;
+  finding_recall: number;
+}
+
+export interface EvalCaseResult {
+  id: string;
+  title: string;
+  category: string;
+  is_clean: boolean;
+  found_expected: boolean;
+  false_positives: number;
+  grounded_ratio: number;
+  patch_passed: boolean | null;
+  latency_ms: number;
+  cost_usd: number;
+  baseline_cost_usd: number;
+  routed_tier: string;
+}
+
+export interface EvalReport {
+  mode: string;
+  generated_at: string;
+  dataset_size: number;
+  bug_cases: number;
+  clean_cases: number;
+  metrics: EvalMetrics;
+  comparison: {
+    baseline_single_strong: EvalVariantSummary;
+    routed_multi_agent: EvalVariantSummary;
+  };
+  cases: EvalCaseResult[];
+}
+
 export type WorkflowSSEEvent =
   | { event: "thread"; data: { thread_id: string } }
   | { event: "status"; data: { message: string; truncated?: boolean } }
   | { event: "node"; data: WorkflowNodeData }
+  | { event: "trace_span"; data: TraceSpan }
   | { event: "interrupt"; data: WorkflowInterruptData }
   | { event: "complete"; data: WorkflowCompleteData }
   | { event: "error"; data: { message: string } };
@@ -138,6 +230,7 @@ const KNOWN_EVENTS = new Set<WorkflowSSEEvent["event"]>([
   "thread",
   "status",
   "node",
+  "trace_span",
   "interrupt",
   "complete",
   "error",
@@ -212,6 +305,23 @@ export async function* parseWorkflowSSEStream(
 }
 
 async function readErrorMessage(resp: Response): Promise<string> {
+  if (resp.status === 429) {
+    const retryAfter = resp.headers.get("Retry-After");
+    let detail = "";
+    try {
+      const text = await resp.text();
+      if (text) {
+        const json = JSON.parse(text) as { detail?: string; message?: string };
+        detail = json.detail ?? json.message ?? "";
+      }
+    } catch {
+      // ignore body parse failure on 429
+    }
+    const base = detail || "Rate limit exceeded (HTTP 429).";
+    return retryAfter
+      ? `${base} Please retry in ${retryAfter}s.`
+      : `${base} Please wait a moment before starting another live PR run.`;
+  }
   const fallback = `HTTP ${resp.status}`;
   try {
     const text = await resp.text();
@@ -261,4 +371,90 @@ export async function* resumeWorkflowStream(
   }
 
   yield* parseWorkflowSSEStream(resp.body);
+}
+
+export async function fetchReplayCases(
+  signal?: AbortSignal
+): Promise<ReplayCase[]> {
+  const resp = await fetch(`${API_BASE}/api/replay/cases`, { signal });
+  if (!resp.ok) {
+    throw new Error(await readErrorMessage(resp));
+  }
+  const json = (await resp.json()) as { cases?: ReplayCase[] };
+  return Array.isArray(json.cases) ? json.cases : [];
+}
+
+export async function* startReplayStream(
+  caseId: string,
+  signal?: AbortSignal
+): AsyncGenerator<WorkflowSSEEvent> {
+  const resp = await fetch(`${API_BASE}/api/replay/start`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ case_id: caseId }),
+    signal,
+  });
+
+  if (!resp.ok || !resp.body) {
+    throw new Error(await readErrorMessage(resp));
+  }
+
+  yield* parseWorkflowSSEStream(resp.body);
+}
+
+export async function* resumeReplayStream(
+  threadId: string,
+  payload: ResumePayload,
+  signal?: AbortSignal
+): AsyncGenerator<WorkflowSSEEvent> {
+  const resp = await fetch(
+    `${API_BASE}/api/replay/${encodeURIComponent(threadId)}/resume`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+
+  if (!resp.ok || !resp.body) {
+    throw new Error(await readErrorMessage(resp));
+  }
+
+  yield* parseWorkflowSSEStream(resp.body);
+}
+
+export async function fetchTraces(
+  signal?: AbortSignal
+): Promise<WorkflowTraceSummary[]> {
+  const resp = await fetch(`${API_BASE}/api/traces`, { signal });
+  if (!resp.ok) {
+    throw new Error(await readErrorMessage(resp));
+  }
+  const json = (await resp.json()) as { traces?: WorkflowTraceSummary[] };
+  return Array.isArray(json.traces) ? json.traces : [];
+}
+
+export async function fetchTraceDetail(
+  threadId: string,
+  signal?: AbortSignal
+): Promise<WorkflowTraceSummary> {
+  const resp = await fetch(
+    `${API_BASE}/api/traces/${encodeURIComponent(threadId)}`,
+    { signal }
+  );
+  if (!resp.ok) {
+    throw new Error(await readErrorMessage(resp));
+  }
+  return (await resp.json()) as WorkflowTraceSummary;
+}
+
+export async function fetchLatestEvalReport(
+  signal?: AbortSignal
+): Promise<EvalReport> {
+  const resp = await fetch(`${API_BASE}/api/evals/latest`, { signal });
+  if (!resp.ok) {
+    throw new Error(await readErrorMessage(resp));
+  }
+  return (await resp.json()) as EvalReport;
 }

@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI
@@ -12,6 +12,10 @@ from pydantic import BaseModel
 
 from app.context.workspace import WorkspaceManager
 from app.github_client import GitHubFetchError, PRData, fetch_pr_data
+from app.observability.rate_limiter import MemoryRateLimiter, create_redis_rate_limiter
+from app.observability.routes import router as observability_router
+from app.observability.trace_store import MemoryTraceStore, create_postgres_trace_store
+from app.replay.routes import router as replay_router
 from app.reviewer import LLMStreamClient, OpenAIStreamClient, stream_pr_review
 from app.workflow.checkpointer import (
     create_memory_checkpointer,
@@ -28,26 +32,48 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     llm_client = OpenAIJsonClient()
     app.state.llm_client = llm_client
     app.state.active_threads = set()
+    app.state.replay_sessions = {}
     workspace_manager = WorkspaceManager()
     try:
         workspace_manager.cleanup_stale()
     except Exception:
         logger.exception("Failed to clean up stale workspaces on startup")
     app.state.workspace_manager = workspace_manager
+
     database_url = os.getenv("DATABASE_URL")
-    try:
-        if database_url:
-            async with create_postgres_checkpointer(database_url) as saver:
-                app.state.checkpointer = saver
-                yield
+    redis_url = os.getenv("REDIS_URL")
+    redis_client = None
+
+    async with AsyncExitStack() as stack:
+        if redis_url:
+            limiter = create_redis_rate_limiter(redis_url)
+            redis_client = limiter._redis
+            app.state.rate_limiter = limiter
         else:
-            app.state.checkpointer = create_memory_checkpointer()
+            app.state.rate_limiter = MemoryRateLimiter()
+
+        try:
+            if database_url:
+                app.state.checkpointer = await stack.enter_async_context(
+                    create_postgres_checkpointer(database_url)
+                )
+                app.state.trace_store = await stack.enter_async_context(
+                    create_postgres_trace_store(database_url)
+                )
+            else:
+                app.state.checkpointer = create_memory_checkpointer()
+                app.state.trace_store = MemoryTraceStore()
             yield
-    finally:
-        await llm_client.aclose()
+        finally:
+            if redis_client is not None:
+                try:
+                    await redis_client.aclose()
+                except Exception:
+                    logger.exception("Failed to close Redis client")
+            await llm_client.aclose()
 
 
-app = FastAPI(title="PR Guardian API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="PR Guardian API", version="0.4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,6 +84,8 @@ app.add_middleware(
 )
 
 app.include_router(workflow_router)
+app.include_router(observability_router)
+app.include_router(replay_router)
 
 
 class ReviewRequest(BaseModel):
