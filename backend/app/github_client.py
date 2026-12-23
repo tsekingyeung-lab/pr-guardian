@@ -1,10 +1,11 @@
 import re
-from typing import Optional
 
 import httpx
 from pydantic import BaseModel
 
-_PR_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:/.*)?$")
+_PR_URL_RE = re.compile(
+    r"^https?://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/(\d+)(?:[/?#].*)?$"
+)
 
 
 class GitHubFetchError(Exception):
@@ -26,48 +27,84 @@ def parse_pr_url(url: str) -> tuple[str, str, int]:
     if not match:
         raise ValueError(f"Invalid GitHub PR URL: {url}")
     owner, repo, num_str = match.groups()
-    return owner, repo, int(num_str)
+    number = int(num_str)
+    if owner in {".", ".."} or repo in {".", ".."} or number <= 0:
+        raise ValueError(f"Invalid GitHub PR URL: {url}")
+    return owner, repo, number
+
+
+def _format_http_error(resp: httpx.Response, context: str) -> str:
+    code = resp.status_code
+    if code == 404:
+        return f"GitHub PR not found (404) while fetching {context}. Ensure the repo is public."
+    if code in (403, 429):
+        retry = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset")
+        hint = f" (retry/reset: {retry})" if retry else ""
+        return f"GitHub API rate limit exceeded ({code}) while fetching {context}{hint}."
+    if code == 406:
+        return f"GitHub PR diff exceeds API size limit (406) while fetching {context}."
+    return f"GitHub API error {code} while fetching {context}."
 
 
 async def fetch_pr_data(
     url: str,
-    client: Optional[httpx.AsyncClient] = None,
+    client: httpx.AsyncClient | None = None,
     max_diff_chars: int = 100_000,
 ) -> PRData:
-    """Fetch PR metadata and unified diff from the GitHub REST API."""
+    """Fetch PR metadata and streamed unified diff from the GitHub REST API."""
     owner, repo, number = parse_pr_url(url)
     api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
 
     owns_client = client is None
     if owns_client:
-        client = httpx.AsyncClient(timeout=15.0, follow_redirects=True)
+        client = httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"User-Agent": "pr-guardian/0.1"},
+        )
 
     try:
-        meta_resp = await client.get(api_url, headers={"Accept": "application/vnd.github.v3+json"})
-        if meta_resp.status_code >= 400:
-            raise GitHubFetchError(
-                f"GitHub API error {meta_resp.status_code} fetching PR metadata: {meta_resp.text}"
+        try:
+            meta_resp = await client.get(
+                api_url, headers={"Accept": "application/vnd.github.v3+json"}
             )
-        meta_json = meta_resp.json()
+            if meta_resp.status_code >= 400:
+                raise GitHubFetchError(_format_http_error(meta_resp, "PR metadata"))
+            meta_json = meta_resp.json()
+        except httpx.HTTPError as exc:
+            raise GitHubFetchError(f"Network error fetching PR metadata: {exc}") from exc
+        except ValueError as exc:
+            raise GitHubFetchError(f"Invalid JSON in GitHub PR metadata: {exc}") from exc
 
-        diff_resp = await client.get(api_url, headers={"Accept": "application/vnd.github.v3.diff"})
-        if diff_resp.status_code >= 400:
-            raise GitHubFetchError(
-                f"GitHub API error {diff_resp.status_code} fetching PR diff: {diff_resp.text}"
-            )
-        raw_diff = diff_resp.text
+        chunks: list[str] = []
+        total_chars = 0
+        truncated = False
+        try:
+            async with client.stream(
+                "GET", api_url, headers={"Accept": "application/vnd.github.v3.diff"}
+            ) as diff_resp:
+                if diff_resp.status_code >= 400:
+                    await diff_resp.aread()
+                    raise GitHubFetchError(_format_http_error(diff_resp, "PR diff"))
+                async for text_chunk in diff_resp.aiter_text():
+                    remaining = max_diff_chars - total_chars
+                    if len(text_chunk) > remaining:
+                        chunks.append(text_chunk[:remaining])
+                        truncated = True
+                        break
+                    chunks.append(text_chunk)
+                    total_chars += len(text_chunk)
+        except httpx.HTTPError as exc:
+            raise GitHubFetchError(f"Network error fetching PR diff: {exc}") from exc
     finally:
         if owns_client:
             await client.aclose()
-
-    truncated = len(raw_diff) > max_diff_chars
-    diff_text = raw_diff[:max_diff_chars] if truncated else raw_diff
 
     return PRData(
         owner=owner,
         repo=repo,
         number=number,
-        title=meta_json.get("title", f"PR #{number}"),
-        diff=diff_text,
+        title=meta_json.get("title") or f"PR #{number}",
+        diff="".join(chunks),
         truncated=truncated,
     )

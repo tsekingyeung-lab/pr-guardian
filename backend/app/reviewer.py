@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from typing import Any, Literal, Protocol
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.github_client import PRData
 
@@ -38,16 +38,18 @@ class OpenAIStreamClient:
         base_url: str | None = None,
         model: str | None = None,
     ):
-        self._api_key = api_key or os.getenv("OPENAI_API_KEY", "")
+        self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         self._base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
         self._model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self._client: AsyncOpenAI | None = None
 
     def _get_client(self) -> AsyncOpenAI:
         if self._client is None:
+            effective_key = self._api_key or ("local-keyless" if self._base_url else "")
             self._client = AsyncOpenAI(
-                api_key=self._api_key,
+                api_key=effective_key,
                 base_url=self._base_url,
+                timeout=60.0,
             )
         return self._client
 
@@ -70,16 +72,27 @@ class OpenAIStreamClient:
             stream=True,
             temperature=0.1,
         )
-        async for chunk in stream:
-            delta = chunk.choices[0].delta.content if chunk.choices else None
-            if delta:
-                yield delta
+        try:
+            async for chunk in stream:
+                delta = chunk.choices[0].delta.content if chunk.choices else None
+                if delta:
+                    yield delta
+        finally:
+            await stream.close()
 
 
-def _strip_code_fences(raw: str) -> str:
+def _extract_json_text(raw: str) -> str:
     text = raw.strip()
-    match = re.match(r"^```(?:json)?\s*\n?(.*?)\n?```$", text, re.DOTALL)
-    return match.group(1).strip() if match else text
+    fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL | re.IGNORECASE)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return text
+
+
+def _is_non_reviewable_diff(diff: str) -> bool:
+    if not diff.strip():
+        return True
+    return "@@" not in diff and "Binary files " in diff
 
 
 def _build_prompt(pr: PRData) -> str:
@@ -96,10 +109,12 @@ async def stream_pr_review(
     llm: LLMStreamClient,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream review tokens from an LLM and yield the parsed ReviewResult."""
-    if not pr.diff.strip():
+    if _is_non_reviewable_diff(pr.diff):
         yield {
             "event": "result",
-            "data": ReviewResult(summary="Empty diff; nothing to review.", findings=[]),
+            "data": ReviewResult(
+                summary="No reviewable text diff; nothing to review.", findings=[]
+            ),
         }
         return
 
@@ -109,6 +124,9 @@ async def stream_pr_review(
         chunks.append(chunk)
         yield {"event": "token", "data": chunk}
 
-    raw_json = _strip_code_fences("".join(chunks))
-    parsed = ReviewResult.model_validate(json.loads(raw_json))
+    raw_json = _extract_json_text("".join(chunks))
+    try:
+        parsed = ReviewResult.model_validate(json.loads(raw_json))
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise ValueError(f"Model returned invalid review JSON: {exc}") from exc
     yield {"event": "result", "data": parsed}

@@ -69,4 +69,11 @@ async def stream_review_endpoint(
         except Exception as exc:
             yield _format_sse("error", {"message": f"Review failed: {exc}"})
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

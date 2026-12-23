@@ -51,6 +51,8 @@ async def test_stream_review_invalid_url_emits_error_event():
     ) as client:
         resp = await client.post("/api/reviews/stream", json={"pr_url": "not-a-valid-url"})
     assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-cache"
+    assert resp.headers.get("x-accel-buffering") == "no"
     events = _parse_sse_events(resp.text)
     assert events[-1][0] == "error"
     assert "Invalid GitHub PR URL" in events[-1][1]["message"]
@@ -78,6 +80,8 @@ async def test_stream_review_emits_status_token_and_result():
         app.dependency_overrides.clear()
 
     assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-cache"
+    assert resp.headers.get("x-accel-buffering") == "no"
     events = _parse_sse_events(resp.text)
     names = [name for name, _ in events]
     assert "status" in names

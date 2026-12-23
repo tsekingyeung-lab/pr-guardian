@@ -39,3 +39,33 @@ async def test_stream_pr_review_parses_structured_json():
     assert len(result_events) == 1
     assert isinstance(result_events[0]["data"], ReviewResult)
     assert result_events[0]["data"].findings[0].severity == "high"
+
+
+@pytest.mark.asyncio
+async def test_stream_pr_review_binary_only_diff_skips_llm():
+    pr = PRData(
+        owner="o",
+        repo="r",
+        number=1,
+        title="Binary",
+        diff="diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n",
+        truncated=False,
+    )
+    events = [e async for e in stream_pr_review(pr, FakeLLM(["should not be called"]))]
+    assert len(events) == 1
+    assert events[0]["event"] == "result"
+    assert events[0]["data"].findings == []
+
+
+@pytest.mark.asyncio
+async def test_stream_pr_review_prose_with_uppercase_fence_and_invalid_json():
+    prose_payload = (
+        'Here is the review:\n```JSON\n{"summary": "Ok", "findings": []}\n```\nDone.'
+    )
+    pr = PRData(owner="o", repo="r", number=1, title="Fix", diff="@@ -1 +1 @@\n+x=1", truncated=False)
+    events = [e async for e in stream_pr_review(pr, FakeLLM([prose_payload]))]
+    assert events[-1]["event"] == "result"
+    assert events[-1]["data"].summary == "Ok"
+
+    with pytest.raises(ValueError, match="invalid review JSON"):
+        _ = [e async for e in stream_pr_review(pr, FakeLLM(["not json at all"]))]
