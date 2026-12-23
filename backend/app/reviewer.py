@@ -38,14 +38,21 @@ class OpenAIStreamClient:
         base_url: str | None = None,
         model: str | None = None,
     ):
-        self._client = AsyncOpenAI(
-            api_key=api_key or os.getenv("OPENAI_API_KEY", ""),
-            base_url=base_url or os.getenv("OPENAI_BASE_URL") or None,
-        )
+        self._api_key = api_key or os.getenv("OPENAI_API_KEY", "")
+        self._base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
         self._model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        self._client: AsyncOpenAI | None = None
+
+    def _get_client(self) -> AsyncOpenAI:
+        if self._client is None:
+            self._client = AsyncOpenAI(
+                api_key=self._api_key,
+                base_url=self._base_url,
+            )
+        return self._client
 
     async def stream_review(self, prompt: str) -> AsyncIterator[str]:
-        stream = await self._client.chat.completions.create(
+        stream = await self._get_client().chat.completions.create(
             model=self._model,
             messages=[
                 {
