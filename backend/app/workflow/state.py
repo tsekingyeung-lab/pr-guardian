@@ -8,6 +8,8 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
+from app.observability.models import LLMCompletion, LLMUsage, calculate_cost_usd
+
 MAX_PATCH_REVISIONS = 3
 AST_CONTEXT_CHAR_BUDGET = 24_000
 MAX_SANDBOX_RETRIES = 2
@@ -111,6 +113,7 @@ class WorkflowState(TypedDict, total=False):
     sandbox_result: dict[str, Any] | None
     sandbox_retries: int
     sandbox_error_log: str | None
+    trace_spans: Annotated[list[dict[str, Any]], operator.add]
 
 
 class LLMJsonClient(Protocol):
@@ -136,7 +139,7 @@ class OpenAIJsonClient:
         self._api_key = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
         self._base_url = base_url or os.getenv("OPENAI_BASE_URL") or None
         self._fast_model = fast_model or os.getenv("OPENAI_FAST_MODEL", "gpt-4o-mini")
-        self._strong_model = strong_model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        self._strong_model = strong_model or os.getenv("OPENAI_MODEL", "gpt-4o")
         self._client: AsyncOpenAI | None = None
 
     def _get_client(self) -> AsyncOpenAI:
@@ -149,12 +152,12 @@ class OpenAIJsonClient:
             )
         return self._client
 
-    async def complete_json(
+    async def complete_json_with_usage(
         self,
         system_prompt: str,
         user_prompt: str,
         tier: Literal["fast", "strong"] = "strong",
-    ) -> str:
+    ) -> LLMCompletion:
         model = self._fast_model if tier == "fast" else self._strong_model
         resp = await self._get_client().chat.completions.create(
             model=model,
@@ -164,13 +167,65 @@ class OpenAIJsonClient:
             ],
             temperature=0.1,
         )
-        return resp.choices[0].message.content or ""
+        content = resp.choices[0].message.content or ""
+        usage = getattr(resp, "usage", None)
+        input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0) if usage is not None else 0
+        output_tokens = int(getattr(usage, "completion_tokens", 0) or 0) if usage is not None else 0
+        cost_usd = calculate_cost_usd(model, input_tokens, output_tokens)
+        baseline_strong_cost_usd = calculate_cost_usd(
+            self._strong_model, input_tokens, output_tokens
+        )
+        return LLMCompletion(
+            content=content,
+            usage=LLMUsage(
+                model=model,
+                tier=tier,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+                baseline_strong_cost_usd=baseline_strong_cost_usd,
+            ),
+        )
 
+    async def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tier: Literal["fast", "strong"] = "strong",
+    ) -> str:
+        completion = await self.complete_json_with_usage(
+            system_prompt, user_prompt, tier=tier
+        )
+        return completion.content
 
     async def aclose(self) -> None:
         if self._client is not None:
             await self._client.close()
             self._client = None
+
+
+async def invoke_llm_json(
+    llm: LLMJsonClient,
+    system_prompt: str,
+    user_prompt: str,
+    tier: Literal["fast", "strong"] = "strong",
+) -> LLMCompletion:
+    """Invoke an LLM client returning content and usage, with fallback for legacy clients."""
+    with_usage = getattr(llm, "complete_json_with_usage", None)
+    if callable(with_usage):
+        return await with_usage(system_prompt, user_prompt, tier=tier)
+    content = await llm.complete_json(system_prompt, user_prompt, tier=tier)
+    return LLMCompletion(
+        content=content,
+        usage=LLMUsage(
+            model="unknown",
+            tier=tier,
+            input_tokens=0,
+            output_tokens=0,
+            cost_usd=0.0,
+            baseline_strong_cost_usd=0.0,
+        ),
+    )
 
 
 def extract_json_payload(raw: str) -> str:
