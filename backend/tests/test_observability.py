@@ -5,10 +5,15 @@ import pytest
 
 from app.github_client import PRData
 from app.observability.models import TraceSpan
+import math
+
 from app.observability.rate_limiter import (
+    CONCURRENT_RETRY_AFTER_SEC,
     CONCURRENT_TTL_SEC,
     MemoryRateLimiter,
     RedisRateLimiter,
+    _ACQUIRE_LUA,
+    _RELEASE_LUA,
 )
 from app.observability.routing import (
     SECURITY_KEYWORDS,
@@ -337,51 +342,58 @@ async def test_memory_rate_limiter_concurrent_and_daily_windows():
     assert (await limiter.acquire_start("1.1.1.1")).allowed is True
 
 
-class _FakeAsyncRedis:
+class _FakeAsyncRedisLua:
     def __init__(self) -> None:
         self.counters: dict[str, int] = {}
         self.zsets: dict[str, dict[str, float]] = {}
         self.ttls: dict[str, int] = {}
+        self.calls: list[tuple] = []
 
-    async def incr(self, key: str) -> int:
-        self.counters[key] = self.counters.get(key, 0) + 1
-        return self.counters[key]
+    async def eval(self, script: str, numkeys: int, *keys_and_args):
+        self.calls.append((script, numkeys, keys_and_args))
+        keys = keys_and_args[:numkeys]
+        args = keys_and_args[numkeys:]
 
-    async def decr(self, key: str) -> int:
-        self.counters[key] = self.counters.get(key, 0) - 1
-        return self.counters[key]
+        if script == _ACQUIRE_LUA:
+            assert numkeys == 2
+            conc_key, win_key = keys
+            max_conc, conc_ttl, daily_limit, window_sec, now, member, conc_retry = args
+            current_conc = self.counters.get(conc_key, 0)
+            if current_conc >= int(max_conc):
+                return [0, int(conc_retry), b"max_concurrent_exceeded"]
 
-    async def delete(self, key: str) -> None:
-        self.counters.pop(key, None)
-        self.zsets.pop(key, None)
-        self.ttls.pop(key, None)
+            cutoff = float(now) - float(window_sec)
+            bucket = self.zsets.setdefault(win_key, {})
+            for m in [k for k, v in bucket.items() if v <= cutoff]:
+                bucket.pop(m, None)
+            if len(bucket) >= int(daily_limit):
+                retry_after = int(window_sec)
+                if bucket:
+                    oldest_score = min(bucket.values())
+                    retry_after = max(1, math.ceil((oldest_score + float(window_sec)) - float(now)))
+                return [0, retry_after, b"daily_limit_exceeded"]
 
-    async def expire(self, key: str, ttl: int) -> None:
-        self.ttls[key] = ttl
+            self.counters[conc_key] = current_conc + 1
+            self.ttls[conc_key] = int(conc_ttl)
+            bucket[str(member)] = float(now)
+            self.ttls[win_key] = int(window_sec)
+            return [1, 0, b""]
 
-    async def zremrangebyscore(self, key: str, min_score: str | float, max_score: float) -> int:
-        bucket = self.zsets.get(key, {})
-        to_remove = [m for m, s in bucket.items() if s <= max_score]
-        for m in to_remove:
-            bucket.pop(m, None)
-        return len(to_remove)
+        if script == _RELEASE_LUA:
+            assert numkeys == 1
+            (conc_key,) = keys
+            val = self.counters.get(conc_key, 0) - 1
+            if val <= 0:
+                self.counters.pop(conc_key, None)
+                return 0
+            self.counters[conc_key] = val
+            return val
 
-    async def zcard(self, key: str) -> int:
-        return len(self.zsets.get(key, {}))
-
-    async def zadd(self, key: str, mapping: dict[str, float]) -> None:
-        self.zsets.setdefault(key, {}).update(mapping)
-
-    async def zrange(self, key: str, start: int, end: int, withscores: bool = False):
-        items = sorted(self.zsets.get(key, {}).items(), key=lambda kv: kv[1])
-        sliced = items[start:] if end == -1 else items[start : end + 1]
-        if withscores:
-            return sliced
-        return [m for m, _ in sliced]
+        raise AssertionError("Unexpected Lua script passed to eval()")
 
 
-async def test_redis_rate_limiter_sliding_window_and_concurrent_caps():
-    fake = _FakeAsyncRedis()
+async def test_redis_rate_limiter_atomic_lua_scripts():
+    fake = _FakeAsyncRedisLua()
     now = [5_000.0]
     limiter = RedisRateLimiter(
         redis_client=fake,
@@ -393,14 +405,34 @@ async def test_redis_rate_limiter_sliding_window_and_concurrent_caps():
 
     d1 = await limiter.acquire_start("9.9.9.9")
     assert d1.allowed is True
+    assert d1.retry_after_sec == 0
+    assert d1.reason == ""
     assert fake.ttls["prg:rl:conc:9.9.9.9"] == CONCURRENT_TTL_SEC
     assert fake.ttls["prg:rl:win:9.9.9.9"] == 60
 
+    # Verify exact Lua args passed for acquire_start.
+    script, numkeys, ka = fake.calls[0]
+    assert script == _ACQUIRE_LUA
+    assert numkeys == 2
+    assert ka[:2] == ("prg:rl:conc:9.9.9.9", "prg:rl:win:9.9.9.9")
+    assert ka[2:6] == (1, CONCURRENT_TTL_SEC, 2, 60)
+    assert ka[8] == CONCURRENT_RETRY_AFTER_SEC
+
+    # Concurrent limit exceeded -> atomically rejected without bumping counter.
     d_conc = await limiter.acquire_start("9.9.9.9")
     assert d_conc.allowed is False
+    assert d_conc.retry_after_sec == CONCURRENT_RETRY_AFTER_SEC
     assert d_conc.reason == "max_concurrent_exceeded"
     assert fake.counters["prg:rl:conc:9.9.9.9"] == 1
 
+    # Release decrements atomically and deletes key when <= 0.
+    await limiter.release_concurrent("9.9.9.9")
+    assert "prg:rl:conc:9.9.9.9" not in fake.counters
+    assert fake.calls[-1][0] == _RELEASE_LUA
+    assert fake.calls[-1][1] == 1
+    assert fake.calls[-1][2] == ("prg:rl:conc:9.9.9.9",)
+
+    # Second release clamps cleanly at 0.
     await limiter.release_concurrent("9.9.9.9")
     assert "prg:rl:conc:9.9.9.9" not in fake.counters
 
@@ -408,7 +440,7 @@ async def test_redis_rate_limiter_sliding_window_and_concurrent_caps():
     assert (await limiter.acquire_start("9.9.9.9")).allowed is True
     await limiter.release_concurrent("9.9.9.9")
 
-    # Daily limit hit -> concurrent counter must roll back cleanly.
+    # Daily limit hit -> atomically rejected with accurate retry_after and 0 active count.
     d_daily = await limiter.acquire_start("9.9.9.9")
     assert d_daily.allowed is False
     assert d_daily.reason == "daily_limit_exceeded"
@@ -418,3 +450,14 @@ async def test_redis_rate_limiter_sliding_window_and_concurrent_caps():
     # After oldest entry expires, allowed again.
     now[0] = 5_061.0
     assert (await limiter.acquire_start("9.9.9.9")).allowed is True
+
+
+async def test_redis_rate_limiter_lua_script_contains_atomic_guards():
+    assert 'redis.call("GET", conc_key)' in _ACQUIRE_LUA
+    assert 'redis.call("ZREMRANGEBYSCORE"' in _ACQUIRE_LUA
+    assert 'redis.call("ZCARD"' in _ACQUIRE_LUA
+    assert 'redis.call("INCR", conc_key)' in _ACQUIRE_LUA
+    assert 'redis.call("EXPIRE", conc_key, conc_ttl)' in _ACQUIRE_LUA
+    assert 'redis.call("ZADD", win_key' in _ACQUIRE_LUA
+    assert 'redis.call("DECR", conc_key)' in _RELEASE_LUA
+    assert 'redis.call("DEL", conc_key)' in _RELEASE_LUA

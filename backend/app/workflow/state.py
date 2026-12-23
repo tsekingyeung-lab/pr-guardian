@@ -114,6 +114,8 @@ class WorkflowState(TypedDict, total=False):
     sandbox_retries: int
     sandbox_error_log: str | None
     trace_spans: Annotated[list[dict[str, Any]], operator.add]
+    mode: Literal["live", "replay"]
+    replay_case_id: str | None
 
 
 class LLMJsonClient(Protocol):

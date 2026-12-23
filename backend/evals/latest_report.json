@@ -1,6 +1,6 @@
 {
   "mode": "dry-run",
-  "generated_at": "2026-12-23T19:19:53Z",
+  "generated_at": "2026-12-23T19:26:42Z",
   "dataset_size": 25,
   "bug_cases": 20,
   "clean_cases": 5,
@@ -9,20 +9,20 @@
     "false_positive_rate": 0.0,
     "evidence_grounding_rate": 1.0,
     "patch_pass_rate": 0.8235,
-    "avg_latency_ms": 1497,
-    "avg_cost_usd": 0.006264,
+    "avg_latency_ms": 1462,
+    "avg_cost_usd": 0.006051,
     "baseline_strong_avg_cost_usd": 0.012599,
-    "cost_savings_pct": 50.3
+    "cost_savings_pct": 52.0
   },
   "comparison": {
     "baseline_single_strong": {
       "avg_cost_usd": 0.012599,
-      "avg_latency_ms": 1916,
+      "avg_latency_ms": 1871,
       "finding_recall": 0.8
     },
     "routed_multi_agent": {
-      "avg_cost_usd": 0.006264,
-      "avg_latency_ms": 1497,
+      "avg_cost_usd": 0.006051,
+      "avg_latency_ms": 1462,
       "finding_recall": 0.85
     }
   },
@@ -92,10 +92,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": false,
-      "latency_ms": 2180,
-      "cost_usd": 0.010471,
+      "latency_ms": 1200,
+      "cost_usd": 0.005395,
       "baseline_cost_usd": 0.014138,
-      "routed_tier": "strong"
+      "routed_tier": "fast"
     },
     {
       "id": "bug-06",
@@ -106,10 +106,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": true,
-      "latency_ms": 1740,
-      "cost_usd": 0.01026,
+      "latency_ms": 1290,
+      "cost_usd": 0.005513,
       "baseline_cost_usd": 0.014093,
-      "routed_tier": "strong"
+      "routed_tier": "fast"
     },
     {
       "id": "bug-07",
@@ -218,10 +218,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": true,
-      "latency_ms": 1290,
-      "cost_usd": 0.005406,
+      "latency_ms": 2070,
+      "cost_usd": 0.010576,
       "baseline_cost_usd": 0.014318,
-      "routed_tier": "fast"
+      "routed_tier": "strong"
     },
     {
       "id": "bug-15",
@@ -260,10 +260,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": null,
-      "latency_ms": 1430,
-      "cost_usd": 0.005121,
+      "latency_ms": 780,
+      "cost_usd": 0.000468,
       "baseline_cost_usd": 0.008345,
-      "routed_tier": "strong"
+      "routed_tier": "fast"
     },
     {
       "id": "bug-18",
@@ -288,10 +288,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": false,
-      "latency_ms": 2070,
-      "cost_usd": 0.010697,
+      "latency_ms": 1380,
+      "cost_usd": 0.005292,
       "baseline_cost_usd": 0.014372,
-      "routed_tier": "strong"
+      "routed_tier": "fast"
     },
     {
       "id": "bug-20",
@@ -316,10 +316,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": null,
-      "latency_ms": 780,
-      "cost_usd": 0.000468,
+      "latency_ms": 1320,
+      "cost_usd": 0.00498,
       "baseline_cost_usd": 0.008323,
-      "routed_tier": "fast"
+      "routed_tier": "strong"
     },
     {
       "id": "clean-02",
@@ -330,10 +330,10 @@
       "false_positives": 0,
       "grounded_ratio": 1.0,
       "patch_passed": null,
-      "latency_ms": 870,
-      "cost_usd": 0.000479,
+      "latency_ms": 1430,
+      "cost_usd": 0.005367,
       "baseline_cost_usd": 0.008547,
-      "routed_tier": "fast"
+      "routed_tier": "strong"
     },
     {
       "id": "clean-03",

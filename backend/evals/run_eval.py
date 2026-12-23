@@ -178,9 +178,7 @@ def run_dry_run(
     """Run deterministic simulated evaluation with zero API calls (pipeline verification)."""
     results: list[EvalCaseResult] = []
     for idx, case in enumerate(cases):
-        routed_tier: Literal["fast", "strong"] = (
-            "strong" if case.category in _SECURITY_CATEGORIES else "fast"
-        )
+        routed_tier = _select_tier_for_case(case)
         findings: list[Finding] = []
         patch_passed: bool | None = None
 

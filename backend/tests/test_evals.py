@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from app.github_client import PRData
+from app.observability.routing import select_reviewer_tier
 from app.workflow.state import Finding
 from evals.run_eval import (
     DEFAULT_DATASET_PATH,
@@ -347,3 +349,27 @@ def test_aggregate_report_handles_empty_cases():
     assert report.metrics.cost_savings_pct == 0.0
     md = render_markdown_report(run_dry_run(load_dataset(DEFAULT_DATASET_PATH)))
     assert "dry-run" in md
+
+
+def test_dry_run_routed_tier_matches_select_reviewer_tier():
+    cases = load_dataset(DEFAULT_DATASET_PATH)
+    report = run_dry_run(cases)
+    by_id = {r.id: r for r in report.cases}
+
+    for case in cases:
+        pr = PRData(
+            owner="eval",
+            repo="benchmark",
+            number=1,
+            title=case.title,
+            diff=case.diff,
+        )
+        expected_tier, _reason = select_reviewer_tier(pr, "correctness")
+        assert by_id[case.id].routed_tier == expected_tier, (
+            f"{case.id}: routed_tier={by_id[case.id].routed_tier} != expected={expected_tier}"
+        )
+
+    # Specifically confirm security-keyword cases flagged in review match real router.
+    for cid in ("clean-01", "clean-02", "bug-14"):
+        assert by_id[cid].routed_tier == "strong"
+

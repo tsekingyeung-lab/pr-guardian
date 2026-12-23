@@ -24,6 +24,7 @@ from app.workflow.routes import (
     _extract_interrupt,
     _format_sse,
     _get_active_threads,
+    _safe_mark_trace_failed,
     _stream_graph_execution,
     get_workflow_checkpointer,
     get_workflow_llm,
@@ -36,21 +37,6 @@ router = APIRouter(prefix="/api/replay", tags=["replay"])
 
 class StartReplayRequest(BaseModel):
     case_id: str
-
-
-def _get_replay_sessions(request: Request) -> dict[str, str]:
-    sessions = getattr(request.app.state, "replay_sessions", None)
-    if sessions is None:
-        sessions = {}
-        request.app.state.replay_sessions = sessions
-    return sessions
-
-
-def _resolve_case_id_by_pr_url(pr_url: str) -> str | None:
-    for case in list_replay_cases():
-        if case.pr_url == pr_url:
-            return case.id
-    return None
 
 
 @router.get("/cases")
@@ -75,7 +61,6 @@ async def start_replay(
 
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
-    _get_replay_sessions(request)[thread_id] = meta.id
 
     async def event_generator() -> AsyncIterator[str]:
         try:
@@ -106,6 +91,8 @@ async def start_replay(
                 "trace_spans": [],
                 "patch_revision": 0,
                 "sandbox_retries": 0,
+                "mode": "replay",
+                "replay_case_id": meta.id,
                 "status": "started",
             }
             async for frame in _stream_graph_execution(
@@ -119,6 +106,7 @@ async def start_replay(
             ):
                 yield frame
         except Exception:
+            await _safe_mark_trace_failed(trace_store, thread_id, meta.pr_url, "replay")
             logger.exception("Replay %s (case %s) failed", thread_id, meta.id)
             yield _format_sse(
                 "error", {"message": "Replay failed due to an internal error."}
@@ -147,17 +135,26 @@ async def resume_replay(
             detail="Workflow thread is already resuming",
         )
 
-    sessions = _get_replay_sessions(request)
     config = {"configurable": {"thread_id": thread_id}}
     probe_graph = build_pr_graph(llm, checkpointer)
     snapshot = await probe_graph.aget_state(config)
     if not snapshot.values:
         raise HTTPException(status_code=404, detail="Replay thread not found")
 
+    if snapshot.values.get("mode") != "replay":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot resume a non-replay workflow via the replay endpoint",
+        )
+
+    case_id = snapshot.values.get("replay_case_id")
+    if not isinstance(case_id, str) or not case_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Replay checkpoint is missing replay_case_id",
+        )
+
     pr_url = str(snapshot.values.get("pr_url", ""))
-    case_id = sessions.get(thread_id) or _resolve_case_id_by_pr_url(pr_url)
-    if not case_id:
-        raise HTTPException(status_code=404, detail="Replay case metadata not found")
 
     pending = _extract_interrupt(snapshot)
     if pending is None:
@@ -213,6 +210,7 @@ async def resume_replay(
             ):
                 yield frame
         except Exception:
+            await _safe_mark_trace_failed(trace_store, thread_id, pr_url, "replay")
             logger.exception("Replay resume failed for %s", thread_id)
             yield _format_sse(
                 "error", {"message": "Replay resume failed due to an internal error."}

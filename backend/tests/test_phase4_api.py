@@ -256,3 +256,218 @@ async def test_rate_limiter_blocks_live_start_with_429_but_allows_replay():
             assert events[-1][0] == "complete"
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_replay_to_live_and_live_to_replay_resume_return_409():
+    from app.replay.fixtures import REPLAY_FIXTURES
+
+    saver = create_memory_checkpointer()
+    store = MemoryTraceStore()
+    limiter = MemoryRateLimiter(daily_limit=10, max_concurrent=5, window_sec=3600)
+    fixture = REPLAY_FIXTURES["sqli-auth-bypass"]
+
+    async def fake_fetcher(url: str) -> PRData:
+        # Deliberately reuse the fixture's exact PR URL to verify URL fallback is gone.
+        return fixture.pr.model_copy(deep=True)
+
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: saver
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_trace_store] = lambda: store
+    app.dependency_overrides[get_rate_limiter] = lambda: limiter
+    app.dependency_overrides[get_workflow_fetcher] = lambda: fake_fetcher
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            # 1. Start replay -> paused at select_findings
+            r_replay = await client.post(
+                "/api/replay/start",
+                json={"case_id": "sqli-auth-bypass"},
+            )
+            assert r_replay.status_code == 200
+            replay_tid = _parse_sse(r_replay.text)[0][1]["thread_id"]
+
+            # Trying to resume replay thread via LIVE endpoint -> 409 Conflict
+            r_cross1 = await client.post(
+                f"/api/workflows/{replay_tid}/resume",
+                json={
+                    "breakpoint": "select_findings",
+                    "selected_finding_ids": ["security-1"],
+                    "action": "continue",
+                },
+            )
+            assert r_cross1.status_code == 409
+
+            # 2. Start live workflow with same PR URL as fixture (using custom handlers to pause cleanly)
+            from app.workflow.graph import AgentHandlers
+            from app.workflow.routes import get_workflow_handlers
+            from app.workflow.state import Finding, TriagePlan
+
+            async def triage(pr, llm):
+                return TriagePlan(summary="ok", focus_files=["app/db/users.py"], risk_areas=["sql"])
+
+            async def review(pr, t, role, llm):
+                if role == "security":
+                    return [
+                        Finding(
+                            id="s-1",
+                            agent="security",
+                            file_path="app/db/users.py",
+                            line=1,
+                            severity="high",
+                            title="SQLi",
+                            evidence="SELECT",
+                            explanation="exp",
+                            suggestion="fix",
+                        )
+                    ]
+                return []
+
+            async def patch_fn(pr, selected, llm, **kw):
+                raise AssertionError("should not reach patcher")
+
+            app.dependency_overrides[get_workflow_handlers] = lambda: AgentHandlers(
+                triage=triage,
+                review=review,
+                deduplicate=lambda fs: fs,
+                patch=patch_fn,
+            )
+
+            r_live = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": fixture.meta.pr_url},
+            )
+            assert r_live.status_code == 200
+            live_events = _parse_sse(r_live.text)
+            live_tid = live_events[0][1]["thread_id"]
+            assert live_events[-1][0] == "interrupt"
+
+            # Trying to resume LIVE thread via REPLAY endpoint -> 409 Conflict
+            r_cross2 = await client.post(
+                f"/api/replay/{live_tid}/resume",
+                json={
+                    "breakpoint": "select_findings",
+                    "selected_finding_ids": ["s-1"],
+                    "action": "continue",
+                },
+            )
+            assert r_cross2.status_code == 409
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_cors_exposes_retry_after_header():
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # Starlette CORSMiddleware emits Access-Control-Expose-Headers on actual responses.
+        r = await client.get(
+            "/health",
+            headers={"Origin": "http://localhost:3000"},
+        )
+        assert r.status_code == 200
+        expose = r.headers.get("access-control-expose-headers", "")
+        assert "retry-after" in expose.lower()
+
+
+@pytest.mark.asyncio
+async def test_legacy_review_stream_enforces_rate_limit_and_503_on_limiter_error():
+    from app.main import get_pr_fetcher
+
+    limiter = MemoryRateLimiter(daily_limit=1, max_concurrent=1, window_sec=3600)
+
+    async def fake_fetcher(url: str) -> PRData:
+        return PRData(owner="o", repo="r", number=1, title="T", diff="")
+
+    app.dependency_overrides[get_rate_limiter] = lambda: limiter
+    app.dependency_overrides[get_pr_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: create_memory_checkpointer()
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_trace_store] = lambda: MemoryTraceStore()
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r1 = await client.post(
+                "/api/reviews/stream",
+                json={"pr_url": "https://github.com/o/r/pull/1"},
+            )
+            assert r1.status_code == 200
+
+            r2 = await client.post(
+                "/api/reviews/stream",
+                json={"pr_url": "https://github.com/o/r/pull/1"},
+            )
+            assert r2.status_code == 429
+            assert int(r2.headers["Retry-After"]) >= 1
+
+            class BrokenLimiter:
+                async def acquire_start(self, client_ip: str):
+                    raise RuntimeError("redis connection refused")
+
+                async def release_concurrent(self, client_ip: str) -> None:
+                    pass
+
+            app.dependency_overrides[get_rate_limiter] = lambda: BrokenLimiter()
+            r_wf_503 = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": "https://github.com/o/r/pull/1"},
+            )
+            assert r_wf_503.status_code == 503
+            r_leg_503 = await client.post(
+                "/api/reviews/stream",
+                json={"pr_url": "https://github.com/o/r/pull/1"},
+            )
+            assert r_leg_503.status_code == 503
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_failed_workflow_marks_trace_status_failed():
+    from app.workflow.graph import AgentHandlers
+    from app.workflow.routes import get_workflow_handlers
+
+    saver = create_memory_checkpointer()
+    store = MemoryTraceStore()
+    limiter = MemoryRateLimiter(daily_limit=10, max_concurrent=5, window_sec=3600)
+
+    async def fake_fetcher(url: str) -> PRData:
+        return PRData(owner="o", repo="r", number=99, title="Boom", diff="@@ -1 +1 @@\n+x = 1")
+
+    async def failing_triage(pr, llm):
+        raise RuntimeError("triage crashed")
+
+    app.dependency_overrides[get_workflow_checkpointer] = lambda: saver
+    app.dependency_overrides[get_workflow_llm] = lambda: DummyLLM()
+    app.dependency_overrides[get_trace_store] = lambda: store
+    app.dependency_overrides[get_rate_limiter] = lambda: limiter
+    app.dependency_overrides[get_workflow_fetcher] = lambda: fake_fetcher
+    app.dependency_overrides[get_workflow_handlers] = lambda: AgentHandlers(
+        triage=failing_triage,
+        review=lambda *a, **k: None,
+        deduplicate=lambda fs: fs,
+        patch=lambda *a, **k: None,
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r = await client.post(
+                "/api/workflows/start",
+                json={"pr_url": "https://github.com/o/r/pull/99"},
+            )
+            events = _parse_sse(r.text)
+            thread_id = events[0][1]["thread_id"]
+            assert events[-1][0] == "error"
+
+            trace = await store.get_trace(thread_id)
+            assert trace is not None
+            assert trace.status == "failed"
+    finally:
+        app.dependency_overrides.clear()

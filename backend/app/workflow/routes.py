@@ -95,6 +95,46 @@ def _safe_cleanup_workspace(
         logger.exception("Failed to clean up workspace for thread %s", thread_id)
 
 
+async def _safe_mark_trace_failed(
+    trace_store: TraceStore | None,
+    thread_id: str,
+    pr_url: str,
+    mode: Literal["live", "replay"],
+) -> None:
+    if trace_store is None:
+        return
+    try:
+        await trace_store.upsert_trace(thread_id, pr_url, mode, "failed")
+    except Exception:
+        logger.exception("Failed to mark trace %s as failed", thread_id)
+
+
+async def acquire_rate_limit_or_raise(
+    rate_limiter: RateLimiter, client_ip: str
+) -> None:
+    """Acquire a rate-limit slot or raise HTTP 503 (backend error) / 429 (limit hit)."""
+    try:
+        decision = await rate_limiter.acquire_start(client_ip)
+    except Exception as exc:
+        logger.exception("Rate limiter unavailable for client %s", client_ip)
+        raise HTTPException(
+            status_code=503,
+            detail="Rate limiting service is temporarily unavailable.",
+        ) from exc
+    if not decision.allowed:
+        retry_after = max(1, decision.retry_after_sec)
+        detail = (
+            "Too many concurrent workflow runs. Please wait for an active run to finish."
+            if decision.reason == "max_concurrent_exceeded"
+            else "Daily rate limit exceeded. Try the zero-cost Interactive Replay demo instead."
+        )
+        raise HTTPException(
+            status_code=429,
+            detail=detail,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
 def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
@@ -247,19 +287,7 @@ async def start_workflow(
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> StreamingResponse:
     client_ip = request.client.host if request.client else "unknown"
-    decision = await rate_limiter.acquire_start(client_ip)
-    if not decision.allowed:
-        retry_after = max(1, decision.retry_after_sec)
-        detail = (
-            "Too many concurrent workflow runs. Please wait for an active run to finish."
-            if decision.reason == "max_concurrent_exceeded"
-            else "Daily rate limit exceeded. Try the zero-cost Interactive Replay demo instead."
-        )
-        raise HTTPException(
-            status_code=429,
-            detail=detail,
-            headers={"Retry-After": str(retry_after)},
-        )
+    await acquire_rate_limit_or_raise(rate_limiter, client_ip)
 
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
@@ -291,6 +319,8 @@ async def start_workflow(
                 "trace_spans": [],
                 "patch_revision": 0,
                 "sandbox_retries": 0,
+                "mode": "live",
+                "replay_case_id": None,
                 "status": "started",
             }
             async for frame in _stream_graph_execution(
@@ -306,9 +336,11 @@ async def start_workflow(
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
             _safe_cleanup_workspace(workspace_manager, thread_id)
+            await _safe_mark_trace_failed(trace_store, thread_id, req.pr_url, "live")
             yield _format_sse("error", {"message": str(exc)})
         except Exception:
             _safe_cleanup_workspace(workspace_manager, thread_id)
+            await _safe_mark_trace_failed(trace_store, thread_id, req.pr_url, "live")
             logger.exception("Workflow %s failed", thread_id)
             yield _format_sse("error", {"message": "Workflow failed due to an internal error."})
         finally:
@@ -376,6 +408,12 @@ async def resume_workflow(
     if not snapshot.values:
         raise HTTPException(status_code=404, detail="Workflow thread not found")
 
+    if snapshot.values.get("mode") == "replay":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot resume a replay workflow via the live workflow endpoint",
+        )
+
     pending = _extract_interrupt(snapshot)
     if pending is None:
         raise HTTPException(
@@ -422,8 +460,10 @@ async def resume_workflow(
             ):
                 yield frame
         except (ValueError, GitHubFetchError) as exc:
+            await _safe_mark_trace_failed(trace_store, thread_id, pr_url, "live")
             yield _format_sse("error", {"message": str(exc)})
         except Exception:
+            await _safe_mark_trace_failed(trace_store, thread_id, pr_url, "live")
             logger.exception("Resume failed for workflow %s", thread_id)
             yield _format_sse("error", {"message": "Resume failed due to an internal error."})
         finally:

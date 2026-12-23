@@ -60,9 +60,9 @@ Dataset: **25 curated Python PRs** (**20 bug PRs**, **5 clean negative PRs**).
 | False Positive Rate (clean PRs) | **0.0%** (`0.00`) | — |
 | Evidence Grounding Rate | **100.0%** (`1.00`) | — |
 | Patch Pass Rate | **82.4%** (`0.8235`) | — |
-| Avg Latency | **1,497 ms** | 1,916 ms |
-| Avg Cost / PR | **$0.006264** | $0.012599 |
-| Cost Savings | **50.3%** | — |
+| Avg Latency | **1,462 ms** | 1,871 ms |
+| Avg Cost / PR | **$0.006051** | $0.012599 |
+| Cost Savings | **52.0%** | — |
 
 Run live benchmark:
 

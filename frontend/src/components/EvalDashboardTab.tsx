@@ -182,6 +182,26 @@ export default function EvalDashboardTab() {
         </div>
       ) : report ? (
         <>
+          {report.mode !== "live" && (
+            <div className="rounded-lg border border-amber-500/50 bg-amber-500/15 p-4 text-xs leading-relaxed text-amber-200">
+              <div className="font-semibold text-amber-300">
+                Simulated {report.mode} report — not live LLM measurements
+              </div>
+              <p className="mt-1">
+                The metrics, case outcomes, and baseline comparison bars below
+                are deterministic{" "}
+                <span className="font-mono font-semibold text-amber-100">
+                  {report.mode}
+                </span>{" "}
+                pipeline verification outputs generated without calling an LLM.
+                To run against live models, execute:{" "}
+                <code className="rounded bg-slate-950/80 px-1.5 py-0.5 font-mono text-[11px] text-amber-100">
+                  python -m evals.run_eval --mode live
+                </code>
+              </p>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-4">
               <div className="text-[11px] font-medium uppercase tracking-wider text-slate-400">

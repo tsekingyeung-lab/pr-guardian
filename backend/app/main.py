@@ -5,14 +5,18 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.context.workspace import WorkspaceManager
 from app.github_client import GitHubFetchError, PRData, fetch_pr_data
-from app.observability.rate_limiter import MemoryRateLimiter, create_redis_rate_limiter
+from app.observability.rate_limiter import (
+    MemoryRateLimiter,
+    RateLimiter,
+    create_redis_rate_limiter,
+)
 from app.observability.routes import router as observability_router
 from app.observability.trace_store import MemoryTraceStore, create_postgres_trace_store
 from app.replay.routes import router as replay_router
@@ -21,7 +25,11 @@ from app.workflow.checkpointer import (
     create_memory_checkpointer,
     create_postgres_checkpointer,
 )
-from app.workflow.routes import router as workflow_router
+from app.workflow.routes import (
+    acquire_rate_limit_or_raise,
+    get_rate_limiter,
+    router as workflow_router,
+)
 from app.workflow.state import OpenAIJsonClient
 
 logger = logging.getLogger(__name__)
@@ -32,7 +40,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     llm_client = OpenAIJsonClient()
     app.state.llm_client = llm_client
     app.state.active_threads = set()
-    app.state.replay_sessions = {}
     workspace_manager = WorkspaceManager()
     try:
         workspace_manager.cleanup_stale()
@@ -81,6 +88,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 app.include_router(workflow_router)
@@ -112,9 +120,14 @@ async def health() -> dict[str, str]:
 @app.post("/api/reviews/stream")
 async def stream_review_endpoint(
     req: ReviewRequest,
+    request: Request,
     fetcher: Callable[[str], Awaitable[PRData]] = Depends(get_pr_fetcher),
     llm: LLMStreamClient = Depends(get_llm_client),
+    rate_limiter: RateLimiter = Depends(get_rate_limiter),
 ) -> StreamingResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    await acquire_rate_limit_or_raise(rate_limiter, client_ip)
+
     async def event_generator() -> AsyncIterator[str]:
         try:
             yield _format_sse("status", {"message": "Fetching PR metadata and diff..."})
@@ -135,6 +148,11 @@ async def stream_review_endpoint(
             yield _format_sse("error", {"message": str(exc)})
         except Exception as exc:
             yield _format_sse("error", {"message": f"Review failed: {exc}"})
+        finally:
+            try:
+                await rate_limiter.release_concurrent(client_ip)
+            except Exception:
+                logger.exception("Failed to release rate limit slot for %s", client_ip)
 
     return StreamingResponse(
         event_generator(),
