@@ -5,10 +5,13 @@ import re
 from typing import Annotated, Any, Literal, Protocol
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing_extensions import TypedDict
 
 MAX_PATCH_REVISIONS = 3
+AST_CONTEXT_CHAR_BUDGET = 24_000
+MAX_SANDBOX_RETRIES = 2
+SANDBOX_ERROR_LOG_MAX_CHARS = 4_000
 
 
 class Finding(BaseModel):
@@ -36,6 +39,59 @@ class PatchProposal(BaseModel):
     revision: int = 1
 
 
+class ASTSymbolContext(BaseModel):
+    file_path: str
+    symbol_name: str
+    kind: Literal["function", "class", "method"]
+    start_line: int
+    end_line: int
+    source: str
+
+
+class CallerReference(BaseModel):
+    symbol_name: str
+    file_path: str
+    line: int
+    snippet: str
+
+
+class RelatedTestFile(BaseModel):
+    file_path: str
+    reason: str
+    excerpt: str
+
+
+class ASTContext(BaseModel):
+    modified_symbols: list[ASTSymbolContext] = Field(default_factory=list)
+    callers: list[CallerReference] = Field(default_factory=list)
+    related_tests: list[RelatedTestFile] = Field(default_factory=list)
+    total_chars: int = 0
+    truncated: bool = False
+    error: str | None = None
+
+
+class SandboxCheckStep(BaseModel):
+    name: Literal["git_apply", "ruff", "pytest"]
+    status: Literal["passed", "failed", "skipped", "passed_no_tests"]
+    exit_code: int | None = None
+    output: str = ""
+
+
+class SandboxResult(BaseModel):
+    status: Literal[
+        "passed",
+        "passed_no_tests",
+        "failed",
+        "missing_dependency",
+        "sandbox_unavailable",
+    ]
+    attempts: int = 1
+    steps: list[SandboxCheckStep] = Field(default_factory=list)
+    logs: str = ""
+    missing_module: str | None = None
+    message: str = ""
+
+
 class WorkflowState(TypedDict, total=False):
     thread_id: str
     pr_url: str
@@ -50,6 +106,11 @@ class WorkflowState(TypedDict, total=False):
     decision: Literal["approve", "reject", "abort"] | None
     status: str
     error: str | None
+    workspace_path: str | None
+    ast_context: dict[str, Any] | None
+    sandbox_result: dict[str, Any] | None
+    sandbox_retries: int
+    sandbox_error_log: str | None
 
 
 class LLMJsonClient(Protocol):

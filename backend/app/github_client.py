@@ -19,6 +19,9 @@ class PRData(BaseModel):
     title: str
     diff: str
     truncated: bool = False
+    clone_url: str | None = None
+    head_sha: str | None = None
+    base_sha: str | None = None
 
 
 def parse_pr_url(url: str) -> tuple[str, str, int]:
@@ -100,6 +103,14 @@ async def fetch_pr_data(
         if owns_client:
             await client.aclose()
 
+    head = meta_json.get("head") if isinstance(meta_json.get("head"), dict) else {}
+    base = meta_json.get("base") if isinstance(meta_json.get("base"), dict) else {}
+    head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+    clone_url = head_repo.get("clone_url") or base_repo.get("clone_url")
+    head_sha = head.get("sha")
+    base_sha = base.get("sha")
+
     return PRData(
         owner=owner,
         repo=repo,
@@ -107,4 +118,7 @@ async def fetch_pr_data(
         title=meta_json.get("title") or f"PR #{number}",
         diff="".join(chunks),
         truncated=truncated,
+        clone_url=clone_url,
+        head_sha=head_sha,
+        base_sha=base_sha,
     )

@@ -80,3 +80,54 @@ async def test_fetch_pr_data_handles_null_title_and_transport_error():
     async with httpx.AsyncClient(transport=httpx.MockTransport(error_handler)) as client:
         with pytest.raises(GitHubFetchError, match="network down"):
             await fetch_pr_data("https://github.com/o/r/pull/1", client=client)
+
+
+@pytest.mark.asyncio
+async def test_fetch_pr_data_extracts_clone_url_and_shas():
+    meta = {
+        "title": "Add feature",
+        "head": {
+            "sha": "abc123",
+            "repo": {"clone_url": "https://github.com/fork-owner/r.git"},
+        },
+        "base": {
+            "sha": "def456",
+            "repo": {"clone_url": "https://github.com/o/r.git"},
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Accept") == "application/vnd.github.v3.diff":
+            return httpx.Response(200, text="+ x = 1")
+        return httpx.Response(200, json=meta)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        data = await fetch_pr_data("https://github.com/o/r/pull/42", client=client)
+
+    assert data.clone_url == "https://github.com/fork-owner/r.git"
+    assert data.head_sha == "abc123"
+    assert data.base_sha == "def456"
+
+
+@pytest.mark.asyncio
+async def test_fetch_pr_data_deleted_fork_falls_back_to_base_clone_url():
+    meta = {
+        "title": "PR from deleted fork",
+        "head": {"sha": "abc123", "repo": None},
+        "base": {
+            "sha": "def456",
+            "repo": {"clone_url": "https://github.com/o/r.git"},
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Accept") == "application/vnd.github.v3.diff":
+            return httpx.Response(200, text="+ x = 1")
+        return httpx.Response(200, json=meta)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        data = await fetch_pr_data("https://github.com/o/r/pull/43", client=client)
+
+    assert data.clone_url == "https://github.com/o/r.git"
+    assert data.head_sha == "abc123"
+    assert data.base_sha == "def456"
